@@ -37,7 +37,7 @@ class AgentLightningModule(pl.LightningModule):
         """
         features, targets = batch
 
-        prediction = self.agent.forward(features)
+        prediction = self.agent.forward_with_targets(features, targets)
         loss_dict = self.agent.compute_loss(features, targets, prediction)
 
         if type(loss_dict) is dict:

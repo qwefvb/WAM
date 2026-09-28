@@ -1,0 +1,215 @@
+# WAM model
+
+WAMModel contains the model and losses. WAMAgent connects them to NAVSIM's
+AbstractAgent training interface. Source files in this directory leave the
+existing DrivoR agent untouched.
+
+The scene encoder reuses DrivoR's DINOv2-LoRA ImgEncoder. The learnable
+scene_embeds are input queries; the encoder outputs are the scene registers
+predicted by the world model. Defaults: 4 cameras × 16 registers, 32 memory
+registers, width 256, 8 steps at 0.5 seconds, and 4 planning candidates.
+
+    from navsim.agents.WAM import WAMConfig, WAMModel, WAMLoss
+    model = WAMModel(WAMConfig(num_candidates=4))
+    criterion = WAMLoss(relative_depth=True)
+
+Input conventions:
+- current_images: [B,1,Ncam,3,Himage,Wimage]. The singleton temporal dimension denotes the current frame. WAMModel expects DrivoR-normalized float images; WAMAgent accepts uint8 cached images and normalizes them.
+- history_actions: [B,H-1,5], required when H > 1.
+- Each action: local_dx, local_dy, sin(local_dyaw), cos(local_dyaw), dt_seconds.
+- history_registers: [B,H,Ncam*registers_per_camera,D], alternative to images.
+- current_ego_status: [B,ego_dim] or [B,H,ego_dim].
+- future_actions: [B,K,5], recorded actions for stage-one world supervision.
+- current_depth: [B,1,Hd,Wd], valid finite positive values for the observed frame.
+- current_bev: [B,Hb,Wb], observed-frame integer BEV classes; -1 means unknown.
+- future_depth: [B,K,1,Hd,Wd], valid finite positive values.
+- future_bev: [B,K,Hb,Wb], integer classes; -1 means unknown.
+- trajectory: [B,K,3], x,y,yaw in the current ego frame.
+- depth_intrinsics: optional [B,K,3,3], scaled to depth-output pixel coordinates.
+- current_depth_intrinsics: optional [B,3,3], scaled to depth-output pixel coordinates.
+
+The first camera is the front camera. The NAVSIM builder uses only the current
+frame, with camera order F0, B0, L0, R0 (H=1). WoTE-style BEV labels remain in
+the *current* ego coordinate system at every future step. The default extent
+is x=[0,32] m forward and y=[-32,32] m lateral at 0.25 m per pixel. The
+BEV tensor is [128,256], with x on the first spatial axis and y on the
+second. Classes are background, lane/intersection, walkway, centerline,
+static object, vehicle, pedestrian and future ego box (indices 0..7).
+
+Preheat the scene encoder and spatial heads on observed frames:
+
+    output = model.forward_reconstruction(current_images, current_front_intrinsics)
+    losses = criterion(output, {"depth": depth, "bev": bev})
+
+Neither training stage uses future-image register targets. There is no
+target encoder or latent matching loss. Predicted registers are recurrent
+hidden states trained through the depth, BEV and planning objectives.
+Cached history registers remain usable, but must be regenerated if the
+online scene encoder changes.
+
+First-stage world training uses the single recorded trajectory plus current- and future-frame depth/BEV labels. The current learned scene registers are decoded directly by the same spatial heads:
+
+    observations = {
+        "current_images": current_images,
+        "history_actions": history_actions,
+    }
+    world = model.forward_world(
+        observations, actual_actions,
+        depth_intrinsics=future_front_intrinsics,
+    )
+    losses = criterion(world, {
+        "current_depth": current_depth,
+        "current_bev": current_bev,
+        "current_depth_valid_mask": current_depth_mask,
+        "future_depth": future_depth,
+        "future_bev": future_bev,
+        "depth_valid_mask": depth_mask,
+        "bev_valid_mask": bev_mask,
+        "frame_valid_mask": frame_mask,
+    })
+
+World outputs: registers [B,K,Ncam*registers_per_camera,D], memories
+[B,K,memory_registers,D], depth [B,K,1,Hd,Wd] and BEV logits
+[B,K,C,Hb,Wb]. Predicted registers are decoded at each step; memory is the
+recurrent hidden state. The predictor reads the fixed observed T scene;
+there is no target-register loss in either stage. The depth loss is
+scale-invariant by default for relative pseudo-labels. For verified
+metric labels, use WAMLoss(relative_depth=False).
+Both world and joint outputs also provide ``current_reconstruction`` with the
+observed scene registers and their depth [B,1,Hd,Wd] and BEV logits
+[B,C,Hb,Wb]. When current labels are present, current depth and BEV use
+``current_depth_weight`` and ``current_bev_weight`` (both default 2.0);
+future depth and BEV use ``depth_weight`` and ``bev_weight`` (both default 1.0).
+
+Second-stage planning starts with num_candidates independently learned
+candidate queries. They produce N complete initial trajectories [B,N,K,3].
+Each candidate has its own copy of the observed memory. During refinement,
+candidate actions condition its world rollout. Every future memory update
+reads the fixed observed T scene register, the predicted successor, and the
+action; the world predictor reads that same observed scene and updated memory
+at every step.
+The waypoint queries first read the T scene to produce the initial plan.
+After each of the 8 world steps they read updated memory and revise the
+complete trajectory. The next imagined action follows that revision while
+already imagined waypoints stay committed within the rollout.
+A later refinement round restarts from the same observed memory along the
+revised trajectory. After the last revision the scorer compares each final
+trajectory with the fixed observed T scene registers and selects the
+highest-scoring candidate. Scoring does not run another world rollout.
+
+    joint = model.forward_joint(
+        observations, current_ego_status,
+        future_actions=actual_actions,
+        depth_intrinsics=future_front_intrinsics,
+    )
+    losses = criterion(joint, {
+        "trajectory": actual_trajectory,
+        "current_depth": current_depth,
+        "current_bev": current_bev,
+        "current_depth_valid_mask": current_depth_mask,
+        "future_depth": future_depth,
+        "future_bev": future_bev,
+        # Optional: computed for these exact final candidates.
+        "candidate_subscores": pdm_components,  # [B,N,7]
+        "candidate_quality": quality,           # [B,N]
+    })
+
+Joint outputs:
+- candidate_trajectories: [B,N,K,3], all refined plans.
+- candidate_score_logits: six DrivoR-style criterion logits, each [B,N].
+- candidate_scores: [B,N], weighted composite log score, larger is better.
+- selected_index: [B], argmax of scores.
+- trajectory: [B,K,3], selected candidate.
+- planning_rounds[r].trajectory_intermediates: [B,N,K,K,3].
+- world_supervision: one recorded-action branch, only when future_actions
+  is provided.
+
+The initial trajectory and every world-step revision receive their own
+The initial trajectory and every world-step revision form WAM's proposal
+list. Its trajectory objective follows DrivoR: each proposal set receives
+best-of-N full-state L1 imitation and full-trajectory inter-proposal
+diversity, accumulated in order with `prev_weight` and `inter_weight`.
+The final candidate is the last revision and is therefore not counted twice.
+Observed multi-frame history is compressed during memory initialization, so
+future memory updates always receive the current T register as `previous`.
+
+As in DrivoR, the scorer
+predicts six criteria independently: no-at-fault collision, drivable-area
+compliance, TTC within bound, ego progress, driving-direction compliance,
+and comfort. It combines sigmoid probabilities using config weights
+noc=1, dac=1, ddc=0, ttc=5, ep=5, comfort=2. The composite matches DrivoR's
+weighted log-score formula. The scorer reads the final candidate plan
+through a trajectory embedding and cross-attends directly to the fixed
+observed T scene registers. The final candidate trajectory is detached
+for scoring. Score loss trains the scorer and, with image inputs, the
+scene encoder. It does not update the world predictor, memory register,
+trajectory queries or trajectory heads. Trajectory losses still train the planning rollout.
+
+Candidate score supervision accepts candidate_subscores as a named dict
+of all six [B,N] criterion tensors or a DrivoR-format [B,N,7] tensor.
+The tensor order is NOC, DAC, progress, TTC, comfort, DDC, unused aggregate.
+The TTC target value 2 is ignored; NOC/DDC target 0.5 maps to 0, following
+DrivoR's loss. The six heads use binary cross-entropy. With all six labels,
+the composite score can rank candidates without an additional rank target.
+
+Optional candidate_quality [B,N] adds cross-entropy ranking supervision
+using its best candidate. Quality labels must be computed by an evaluator
+for these exact final candidates in the current forward pass; scores
+precomputed for other trajectories are invalid. If neither criterion
+labels nor quality are available, the nearest-to-expert candidate becomes
+a provisional rank target. That fallback trains imitation ranking rather
+than collision or safety ranking. Endpoint diversity discourages identical
+candidates.
+
+Only world_supervision receives future depth and BEV losses. In stage two, at
+every rollout step it uses the action from the candidate whose complete action
+trajectory is closest to the recorded trajectory at that step; it does not use
+recorded actions directly. Candidate refinement rollouts use predicted actions
+and trajectory losses.
+Score losses read the observed scene registers directly.
+Neither branch reads future images or receives a register matching loss.
+Selection by argmax is only used for the returned best trajectory;
+training losses use all candidate tensors before selection.
+
+Inference needs observed history and current ego status only:
+
+    prediction = model(observations, current_ego_status)
+    trajectory = prediction["trajectory"]
+    scores = prediction["candidate_scores"]
+
+The model does not require the old PDM metric cache. It exposes
+candidate_quality so an external PDM evaluator can supply quality labels.
+
+## Two-stage NAVSIM training
+
+`WAMAgent` now creates `WAMFeatureBuilder` and `WAMTargetBuilder` by default.
+The feature builder caches only the current four camera images as uint8 and
+an 11-value ego status. The target builder derives the recorded trajectory
+and actions, reads front-camera DA3 depth pseudo-labels, and rasterizes each
+future frame's annotations into the fixed current-frame BEV map using WoTE's
+eight classes. It places the ego box on the *recorded* trajectory.
+
+The depth root defaults to `dataset/depth_labels_da3` in this repository.
+Files are looked up as `{depth_root}/{depth_split}/{log_name}/{initial_token}/`
+`frame_04.npy` through `frame_11.npy` for the standard 4-history-frame split.
+`depth_split` defaults to `navtrain`; use `navtest` for that split. Missing
+labels raise an error with the exact path. Depth is resized to the WAM output
+size, and invalid pixels are masked. No future images are loaded.
+
+The Hydra agent config is `agent=wam`. For stage one use `agent.stage=world`;
+for stage two set `agent.stage=joint` and
+`agent.world_checkpoint_path=/path/to/world/last.ckpt`. The same target
+builder supplies depth and BEV losses in both stages. In stage two the target
+trajectory is passed only in the training/validation forward to choose the
+closest candidate action at each rollout step; ordinary inference has no
+access to it. `future_actions` remains the stage-one world-training target.
+Ordinary `agent.forward(features)` uses observed images and ego status only.
+
+Use a separate WAM cache directory and populate it with the NAVSIM dataset
+caching script before setting `use_cache_without_dataset=true`. Each cached
+sample contains `wam_feature.gz` and `wam_target.gz`. Alternatively,
+set `use_cache_without_dataset=false` with a new `cache_path` to build it from
+scenes. Existing DrivoR cache files do not contain the WAM builder entries.
+`train_ckpt_path` resumes a Lightning run; `world_checkpoint_path` transfers
+only model weights between stages. Stage two should use its own checkpoint
+and output directory.

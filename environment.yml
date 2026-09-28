@@ -1,9 +1,17 @@
-name: navsim
+name: drivoR
 channels:
-  - conda-forge
+  - pytorch
+  - nvidia
+  - defaults
 dependencies:
   - python=3.9
   - pip=23.3.1
   - nb_conda_kernels
+  - numpy=1.26.4
+  - pytorch=2.1.0
+  - torchvision=0.16.0
+  - torchaudio=2.1.0
+  - pytorch-cuda=12.1
   - pip:
-    - -r requirements.txt
+    - -e ./nuplan-devkit
+    - -e .

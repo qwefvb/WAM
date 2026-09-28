@@ -47,6 +47,11 @@ class AbstractAgent(torch.nn.Module, ABC):
         """
         raise NotImplementedError
 
+    def forward_with_targets(self, features: Dict[str, torch.Tensor],
+                             targets: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        """Training forward; agents may consume supervision-only inputs."""
+        return self.forward(features)
+
     def get_feature_builders(self) -> List[AbstractFeatureBuilder]:
         """
         :return: List of target builders.

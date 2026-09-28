@@ -1,0 +1,18 @@
+_target_: navsim.agents.WAM.wam_agent.WAMAgent
+config: {}
+stage: world
+depth_root: null
+depth_split: navtrain
+checkpoint_path: null
+world_checkpoint_path: null
+lr_args:
+  name: AdamW
+  base_lr: 5e-4
+  base_batch_size: 64
+scheduler_args:
+  num_epochs: ${trainer.params.max_epochs}
+  dataset_size: 85000
+# The dataloader batch size is per GPU; WAM's dedicated training config uses 4.
+batch_size: ${dataloader.params.batch_size}
+num_gpus: 4
+accumulate_grad_batches: ${trainer.params.accumulate_grad_batches}

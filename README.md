@@ -28,15 +28,13 @@ ViT-S dinoV2 pretrained model can be found in https://huggingface.co/timm/vit_sm
 The model weights are provided in *GitHub Releases*.
 # Installations 
 ```bash
-conda create -n drivoR python=3.9
+conda env create -f environment.yml
 conda activate drivoR
-pip install torch==2.1.0 torchvision==0.16.0 torchaudio==2.1.0 --index-url https://download.pytorch.org/whl/cu121
-pip install -e ./nuplan-devkit
-pip install -e .
 ```
 
 # Training
 
+On module-based HPC systems, load the requested CUDA modules and set the data paths as follows:
 ```bash
 cd drivoR
 conda activate drivoR
@@ -50,6 +48,16 @@ export NAVSIM_EXP_ROOT="/PATH/TO/drivoR/exp"
 export NAVSIM_DEVKIT_ROOT="/PATH/TO/drivoR/"
 export OPENSCENE_DATA_ROOT="/PATH/TO/drivoR/dataset"
 ```
+
+For the local Conda setup, activate `drivoR` and start NAVSIM-v2 training with this launcher (default batch size 4 per GPU):
+```bash
+bash scripts/training/run_drivor_nav2.sh
+```
+Set `BATCH_SIZE`, `MAX_EPOCHS`, `NUM_GPUS`, or `EXPERIMENT` before launching to override its defaults. For NAVSIM-v1, run:
+```bash
+bash scripts/training/run_drivor_nav1.sh
+```
+
 Cache train metrics for pdm score calculation:
 ```bash
 python navsim/planning/script/run_train_metric_caching.py

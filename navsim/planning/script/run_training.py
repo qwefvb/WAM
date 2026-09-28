@@ -138,8 +138,8 @@ def main(cfg: DictConfig) -> None:
     logger.info("Num validation samples: %d", len(val_data))
 
     logger.info("Building Trainer")
-    # automatically resume training
-    # find latest ckpt
+    # Automatic checkpoint discovery is opt-in. A null train_ckpt_path normally
+    # starts a fresh run; set auto_resume=true to resume the newest sibling checkpoint.
     import glob
     def find_latest_checkpoint(search_pattern):
         # List all files matching the pattern
@@ -151,14 +151,17 @@ def main(cfg: DictConfig) -> None:
         return latest_file
 
 
-    if cfg.train_ckpt_path is None:
+    if cfg.get("auto_resume", False) and cfg.train_ckpt_path is None:
         # Pattern to match all .ckpt files in the base_path recursively
         search_pattern = "/".join(str(cfg.output_dir).split("/")[:-1]) + "/*/lightning_logs/version_*/checkpoints/" + '*.ckpt'
         print("/".join(str(cfg.output_dir).split("/")[:-1]))
         print("search_pattern ", search_pattern)
         cfg.train_ckpt_path = find_latest_checkpoint(search_pattern)
         print("cfg.train_ckpt_path ", cfg.train_ckpt_path)
-    trainer = pl.Trainer(**cfg.trainer.params, callbacks=agent.get_training_callbacks())
+    trainer_params = dict(cfg.trainer.params)
+    if cfg.get("lightning_logger") is not None:
+        trainer_params["logger"] = instantiate(cfg.lightning_logger)
+    trainer = pl.Trainer(**trainer_params, callbacks=agent.get_training_callbacks())
 
     if cfg.validation_run:
         logger.info("Starting Validation")
