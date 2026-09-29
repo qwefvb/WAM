@@ -42,8 +42,9 @@ class WAMAgentTest(unittest.TestCase):
             losses = agent.compute_loss(features, targets, output)
             self.assertEqual(set(losses), {
                 "loss", "depth", "bev",
-                "diag_future_depth_abs_rel", "diag_future_depth_rmse",
-                "diag_future_depth_delta1", "diag_future_bev_pixel_accuracy",
+                "diag_future_depth_relative_smooth_l1",
+                "diag_future_depth_relative_log_rmse",
+                "diag_future_bev_pixel_accuracy",
                 "diag_future_bev_miou",
             })
             self.assertTrue(torch.isfinite(losses["loss"]))

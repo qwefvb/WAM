@@ -199,7 +199,7 @@ class WAMBehaviorTest(unittest.TestCase):
         self.assertEqual(tuple(output["candidate_scores"].shape), (1, 4))
         self.assertEqual(predictor_calls, [0, 1])
         self.assertEqual(len(scored_scenes), 1)
-        scene, _ = model._encode_history(observations)
+        scene, _, _ = model._encode_history(observations)
         torch.testing.assert_close(scored_scenes[0], scene)
         self.assertNotIn("candidate_rollout", output)
         quality = torch.tensor([[0., 0., 10., 0.]])
@@ -366,6 +366,54 @@ class WAMBehaviorTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(loss))
         loss.backward()
         self.assertTrue(torch.isfinite(prediction.grad).all())
+
+    def test_depth_is_silog_plus_log_depth_gradient(self):
+        prediction = torch.tensor([[[[1.0, 2.0], [4.0, 8.0]]]])
+        target = torch.ones_like(prediction)
+        criterion = WAMLoss(silog_lambda=0.85, depth_gradient_weight=0.5)
+
+        error = prediction.log()
+        expected_silog = (
+            error.square().mean() - 0.85 * error.mean().square()
+        ).sqrt()
+        expected_gradient = (
+            (error[..., :, 1:] - error[..., :, :-1]).abs().sum()
+            + (error[..., 1:, :] - error[..., :-1, :]).abs().sum()
+        ) / 4
+        torch.testing.assert_close(
+            criterion.depth(prediction, target),
+            expected_silog + 0.5 * expected_gradient,
+        )
+
+    def test_depth_gradient_ignores_invalid_pixel_pairs(self):
+        prediction = torch.tensor([[[[1.0, 4.0], [1.0, 1.0]]]])
+        target = torch.tensor([[[[1.0, 0.0], [1.0, 1.0]]]])
+        criterion = WAMLoss(silog_lambda=0.0, depth_gradient_weight=1.0)
+
+        # The only non-zero neighbouring residual touches the invalid pixel.
+        torch.testing.assert_close(criterion.depth(prediction, target), torch.tensor(0.0))
+
+    def test_depth_head_fuses_configured_dino_feature_levels(self):
+        model = tiny_model()
+        tokens = torch.randn(2, 4, 16, requires_grad=True)
+        dino_features = tuple(torch.randn(2, 16, 2, 3, requires_grad=True)
+                              for _ in model.config.depth_feature_blocks)
+        depth = model.depth_head(tokens, depth_features=dino_features)
+        self.assertEqual(tuple(depth.shape), (2, 1, 4, 6))
+        depth.mean().backward()
+        self.assertTrue(all(feature.grad is not None for feature in dino_features))
+
+    def test_bev_head_accepts_calibrated_front_feature_fusion(self):
+        model = tiny_model()
+        tokens = torch.randn(2, 4, 16)
+        dino_features = tuple(torch.randn(2, 16, 2, 3, requires_grad=True)
+                              for _ in model.config.bev_feature_blocks)
+        intrinsics = torch.tensor([[[8., 0., 4.], [0., 8., 4.], [0., 0., 1.]]]).expand(2, -1, -1)
+        camera_to_ego = torch.eye(4).expand(2, -1, -1)
+        bev = model.bev_head(tokens, dino_features, intrinsics, camera_to_ego)
+        self.assertEqual(tuple(bev.shape), (2, 3, 4, 6))
+        bev.mean().backward()
+        self.assertTrue(all(feature.grad is not None for feature in dino_features))
 
 
 if __name__ == "__main__":

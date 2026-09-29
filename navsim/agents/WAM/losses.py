@@ -9,6 +9,9 @@ from torch import nn
 from .modules.scorer import SCORE_KEYS
 
 
+DEFAULT_BEV_CLASS_WEIGHTS = (0.5, 0.8, 1.0, 1.2, 2.5, 2.0, 3.0, 2.0)
+
+
 def _masked_mean(values: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
     if mask is None:
         return values.mean()
@@ -26,6 +29,8 @@ class WAMLoss(nn.Module):
                  score_weight: float = 1.0,
                  score_component_weight: float = 1.0,
                  relative_depth: bool = True,
+                 silog_lambda: float = 0.85,
+                 depth_gradient_weight: float = 0.5,
                  bev_class_weights: torch.Tensor | None = None,
                  current_depth_weight: float = 2.0,
                  current_bev_weight: float = 2.0) -> None:
@@ -40,6 +45,17 @@ class WAMLoss(nn.Module):
         self.score_weight = score_weight
         self.score_component_weight = score_component_weight
         self.relative_depth = relative_depth
+        if not 0 <= silog_lambda <= 1:
+            raise ValueError("silog_lambda must be in [0, 1]")
+        if depth_gradient_weight < 0:
+            raise ValueError("depth_gradient_weight must be non-negative")
+        self.silog_lambda = silog_lambda
+        self.depth_gradient_weight = depth_gradient_weight
+        # The NAVSIM WAM BEV target has eight classes. Keep supplied weights
+        # as an override for experiments, but balance normal training by default.
+        self._default_bev_class_weights = bev_class_weights is None
+        if bev_class_weights is None:
+            bev_class_weights = torch.tensor(DEFAULT_BEV_CLASS_WEIGHTS, dtype=torch.float32)
         self.register_buffer("bev_class_weights", bev_class_weights)
 
     def depth(self, prediction: torch.Tensor, target: torch.Tensor,
@@ -59,14 +75,38 @@ class WAMLoss(nn.Module):
                 frame_mask.reshape(*frame_mask.shape, *([1] * (valid.ndim - frame_mask.ndim))),
                 prediction.shape,
             )
-        residual = prediction.clamp_min(1e-3).log() - target.clamp_min(1e-3).log()
-        residual = torch.where(valid, residual, torch.zeros_like(residual))
-        if self.relative_depth:
-            mean = (residual * valid).sum(dim=(-1, -2, -3), keepdim=True)
-            count = valid.sum(dim=(-1, -2, -3), keepdim=True).clamp_min(1)
-            residual = residual - mean / count
-        loss = F.smooth_l1_loss(residual, torch.zeros_like(residual), reduction="none")
-        return _masked_mean(loss, valid)
+        # SILog operates independently on each predicted frame. This avoids a
+        # global scale offset in one horizon step cancelling another step's
+        # error. ``relative_depth=False`` retains the prior public option by
+        # disabling SILog's scale-invariant term.
+        log_error = prediction.clamp_min(1e-3).log() - target.clamp_min(1e-3).log()
+        log_error = torch.where(valid, log_error, torch.zeros_like(log_error))
+        spatial_dims = (-1, -2, -3)
+        count = valid.sum(dim=spatial_dims)
+        safe_count = count.clamp_min(1).to(log_error.dtype)
+        mean_error = log_error.sum(dim=spatial_dims) / safe_count
+        mean_squared_error = log_error.square().sum(dim=spatial_dims) / safe_count
+        scale_term = self.silog_lambda if self.relative_depth else 0.0
+        silog_variance = (mean_squared_error - scale_term * mean_error.square()).clamp_min(0)
+        # The offset makes the derivative finite for an exact reconstruction,
+        # while subtracting it keeps the SILog value itself unchanged at zero.
+        epsilon = torch.finfo(log_error.dtype).eps
+        silog = (silog_variance + epsilon).sqrt() - epsilon ** 0.5
+        silog = _masked_mean(silog, count > 0)
+
+        # Compare first-order changes in log-depth only where both pixels in
+        # each finite-difference pair are valid.
+        horizontal_error = log_error[..., :, 1:] - log_error[..., :, :-1]
+        horizontal_valid = valid[..., :, 1:] & valid[..., :, :-1]
+        vertical_error = log_error[..., 1:, :] - log_error[..., :-1, :]
+        vertical_valid = valid[..., 1:, :] & valid[..., :-1, :]
+        gradient_sum = (
+            (horizontal_error.abs() * horizontal_valid).sum()
+            + (vertical_error.abs() * vertical_valid).sum()
+        )
+        gradient_count = horizontal_valid.sum() + vertical_valid.sum()
+        gradient = gradient_sum / gradient_count.clamp_min(1).to(log_error.dtype)
+        return silog + self.depth_gradient_weight * gradient
 
     def bev(self, prediction: torch.Tensor, target: torch.Tensor,
             valid_mask: torch.Tensor | None = None,
@@ -82,8 +122,17 @@ class WAMLoss(nn.Module):
             raise ValueError("BEV prediction must be [B,C,H,W] or [B,K,C,H,W]")
         if target_flat.shape != (pred_flat.shape[0], *pred_flat.shape[-2:]):
             raise ValueError("BEV target shape must match prediction")
+        class_weights = self.bev_class_weights
+        # Unit-test models can intentionally use fewer than the production
+        # eight classes. Do not apply the default eight-class vector there;
+        # explicitly supplied incompatible weights still produce an error.
+        if class_weights is not None and class_weights.numel() != pred_flat.shape[1]:
+            if self._default_bev_class_weights:
+                class_weights = None
+            else:
+                raise ValueError("bev_class_weights must contain one value per BEV class")
         loss = F.cross_entropy(pred_flat, target_flat,
-                               weight=self.bev_class_weights,
+                               weight=class_weights,
                                ignore_index=-1, reduction="none").reshape(target.shape)
         valid = target != -1
         if valid_mask is not None:

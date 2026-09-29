@@ -38,17 +38,25 @@ class WAMModel(nn.Module):
         self.candidate_scorer = CandidateScorer(self.config)
 
     def _encode_history(self, observations: dict[str, torch.Tensor]
-                        ) -> tuple[torch.Tensor, torch.Tensor]:
+                        ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...] | None]:
+        depth_features = None
         if "history_registers" in observations:
             history = observations["history_registers"]
         elif "current_images" in observations:
             images = observations["current_images"]
             if images.ndim != 6 or images.shape[2] != self.config.num_cameras:
                 raise ValueError("current_images must be [B,1,num_cameras,3,H,W]")
-            history = torch.stack(
-                [self.scene_encoder(images[:, index]) for index in range(images.shape[1])],
-                dim=1,
-            )
+            encoded_history = []
+            for index in range(images.shape[1]):
+                if (index == images.shape[1] - 1 and
+                        hasattr(self.scene_encoder, "forward_with_depth_features")):
+                    scene, depth_features = self.scene_encoder.forward_with_depth_features(
+                        images[:, index]
+                    )
+                else:
+                    scene = self.scene_encoder(images[:, index])
+                encoded_history.append(scene)
+            history = torch.stack(encoded_history, dim=1)
         else:
             raise KeyError("observations needs current_images or history_registers")
         if (history.ndim != 4 or history.shape[2:] !=
@@ -65,13 +73,16 @@ class WAMModel(nn.Module):
         memory = self.memory_register.initialize(
             history[:, -1], history[:, :-1], history_action_tokens
         )
-        return history[:, -1], memory
+        return history[:, -1], memory, depth_features
 
     def _rollout(self, scene: torch.Tensor, memory: torch.Tensor,
                  actions: torch.Tensor, *,
                  queries: torch.Tensor | None = None,
                  reference_trajectory: torch.Tensor | None = None,
                  depth_intrinsics: torch.Tensor | None = None,
+                 depth_features: tuple[torch.Tensor, ...] | None = None,
+                 bev_front_intrinsics: torch.Tensor | None = None,
+                 bev_front_camera_to_ego: torch.Tensor | None = None,
                  decode_spatial: bool = True) -> dict[str, Any]:
         if actions.ndim != 3 or actions.shape[0] != scene.shape[0] or actions.shape[-1] != 5:
             raise ValueError("actions must be [B,K,5]")
@@ -115,8 +126,9 @@ class WAMModel(nn.Module):
             memories.append(memory)
             if decode_spatial:
                 intrinsics = None if depth_intrinsics is None else depth_intrinsics[:, step]
-                depths.append(self.depth_head(successor, intrinsics))
-                bevs.append(self.bev_head(successor))
+                depths.append(self.depth_head(successor, intrinsics, depth_features))
+                bevs.append(self.bev_head(successor, depth_features,
+                                           bev_front_intrinsics, bev_front_camera_to_ego))
         result: dict[str, Any] = {
             "registers": torch.stack(predicted, dim=1),
             "memories": torch.stack(memories, dim=1),
@@ -137,38 +149,54 @@ class WAMModel(nn.Module):
         return result
 
     def forward_reconstruction(self, images: torch.Tensor,
-                               depth_intrinsics: torch.Tensor | None = None
+                               depth_intrinsics: torch.Tensor | None = None,
+                               bev_front_intrinsics: torch.Tensor | None = None,
+                               bev_front_camera_to_ego: torch.Tensor | None = None
                                ) -> dict[str, torch.Tensor]:
         """Preheat the scene registers and both spatial heads."""
-        scene = self.scene_encoder(images)
+        if hasattr(self.scene_encoder, "forward_with_depth_features"):
+            scene, depth_features = self.scene_encoder.forward_with_depth_features(images)
+        else:
+            scene, depth_features = self.scene_encoder(images), None
         return {
             "registers": scene,
-            "depth": self.depth_head(scene, depth_intrinsics),
-            "bev": self.bev_head(scene),
+            "depth": self.depth_head(scene, depth_intrinsics, depth_features),
+            "bev": self.bev_head(scene, depth_features, bev_front_intrinsics,
+                                 bev_front_camera_to_ego),
         }
 
     def _decode_current_reconstruction(
-        self, scene: torch.Tensor, current_depth_intrinsics: torch.Tensor | None
+        self, scene: torch.Tensor, current_depth_intrinsics: torch.Tensor | None,
+        depth_features: tuple[torch.Tensor, ...] | None = None,
+        bev_front_intrinsics: torch.Tensor | None = None,
+        bev_front_camera_to_ego: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Decode the observed current-frame scene registers."""
         return {
             "registers": scene,
-            "depth": self.depth_head(scene, current_depth_intrinsics),
-            "bev": self.bev_head(scene),
+            "depth": self.depth_head(scene, current_depth_intrinsics, depth_features),
+            "bev": self.bev_head(scene, depth_features, bev_front_intrinsics,
+                                 bev_front_camera_to_ego),
         }
 
     def forward_world(self, observations: dict[str, torch.Tensor],
                       future_actions: torch.Tensor, *,
                       depth_intrinsics: torch.Tensor | None = None,
-                      current_depth_intrinsics: torch.Tensor | None = None
+                      current_depth_intrinsics: torch.Tensor | None = None,
+                      bev_front_intrinsics: torch.Tensor | None = None,
+                      bev_front_camera_to_ego: torch.Tensor | None = None
                       ) -> dict[str, Any]:
         """Stage 1: supervise current reconstruction and future rollouts."""
-        scene, memory = self._encode_history(observations)
+        scene, memory, depth_features = self._encode_history(observations)
         output = self._rollout(
-            scene, memory, future_actions, depth_intrinsics=depth_intrinsics
+            scene, memory, future_actions, depth_intrinsics=depth_intrinsics,
+            depth_features=depth_features,
+            bev_front_intrinsics=bev_front_intrinsics,
+            bev_front_camera_to_ego=bev_front_camera_to_ego,
         )
         output["current_reconstruction"] = self._decode_current_reconstruction(
-            scene, current_depth_intrinsics
+            scene, current_depth_intrinsics, depth_features, bev_front_intrinsics,
+            bev_front_camera_to_ego,
         )
         return output
 
@@ -177,10 +205,12 @@ class WAMModel(nn.Module):
                       future_actions: torch.Tensor | None = None,
                       target_trajectory: torch.Tensor | None = None,
                       depth_intrinsics: torch.Tensor | None = None,
-                      current_depth_intrinsics: torch.Tensor | None = None
+                      current_depth_intrinsics: torch.Tensor | None = None,
+                      bev_front_intrinsics: torch.Tensor | None = None,
+                      bev_front_camera_to_ego: torch.Tensor | None = None
                       ) -> dict[str, Any]:
         """Refine candidates and decode the observed scene registers."""
-        scene, initial_memory = self._encode_history(observations)
+        scene, initial_memory, depth_features = self._encode_history(observations)
         if ego_status.ndim == 3:
             ego_status = ego_status[:, -1]
         initial_candidates, initial_queries = self.trajectory_decoder.initialize(
@@ -228,7 +258,8 @@ class WAMModel(nn.Module):
         row = torch.arange(batch, device=scores.device)
         result: dict[str, Any] = {
             "current_reconstruction": self._decode_current_reconstruction(
-                scene, current_depth_intrinsics
+                scene, current_depth_intrinsics, depth_features, bev_front_intrinsics,
+                bev_front_camera_to_ego,
             ),
             "trajectory": trajectory[row, selected_index],
             "initial_trajectory": initial_candidates[row, selected_index],
@@ -257,6 +288,9 @@ class WAMModel(nn.Module):
             result["world_supervision"] = self._rollout(
                 scene, initial_memory, spatial_actions,
                 depth_intrinsics=depth_intrinsics,
+                depth_features=depth_features,
+                bev_front_intrinsics=bev_front_intrinsics,
+                bev_front_camera_to_ego=bev_front_camera_to_ego,
             )
             result["spatial_supervision_indices"] = spatial_indices
             result["spatial_supervision_actions"] = spatial_actions
@@ -267,16 +301,23 @@ class WAMModel(nn.Module):
             world = self._rollout(
                 scene, initial_memory, future_actions,
                 depth_intrinsics=depth_intrinsics,
+                depth_features=depth_features,
+                bev_front_intrinsics=bev_front_intrinsics,
+                bev_front_camera_to_ego=bev_front_camera_to_ego,
             )
             result["world_supervision"] = world
         return result
 
     def forward(self, observations: dict[str, torch.Tensor],
                 ego_status: torch.Tensor, *,
-                current_depth_intrinsics: torch.Tensor | None = None
+                current_depth_intrinsics: torch.Tensor | None = None,
+                bev_front_intrinsics: torch.Tensor | None = None,
+                bev_front_camera_to_ego: torch.Tensor | None = None
                 ) -> dict[str, Any]:
         """Inference consumes observed history and current ego status only."""
         return self.forward_joint(
             observations, ego_status,
             current_depth_intrinsics=current_depth_intrinsics,
+            bev_front_intrinsics=bev_front_intrinsics,
+            bev_front_camera_to_ego=bev_front_camera_to_ego,
         )

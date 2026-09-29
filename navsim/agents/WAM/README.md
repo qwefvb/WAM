@@ -72,14 +72,33 @@ World outputs: registers [B,K,Ncam*registers_per_camera,D], memories
 [B,K,memory_registers,D], depth [B,K,1,Hd,Wd] and BEV logits
 [B,K,C,Hb,Wb]. Predicted registers are decoded at each step; memory is the
 recurrent hidden state. The predictor reads the fixed observed T scene;
-there is no target-register loss in either stage. The depth loss is
-scale-invariant by default for relative pseudo-labels. For verified
-metric labels, use WAMLoss(relative_depth=False).
+there is no target-register loss in either stage. The depth loss is SILog plus
+a first-order log-depth gradient loss: ``SILog(lambda=0.85) + 0.5 * L_grad``.
+Both terms honour the depth-valid masks; gradient pairs are used only when both
+neighbouring pixels are valid. ``silog_lambda`` and ``depth_gradient_weight``
+are configurable. The depth loss is scale-invariant by default for relative
+pseudo-labels. For verified metric labels, use ``WAMLoss(relative_depth=False)``
+to disable SILog's scale-invariant term.
+
+Depth labels are not resized: WAM expects their native resolution to exactly
+match ``depth_output_hw`` (the default is 280x504), preserving depth geometry
+and valid-pixel boundaries.
 Both world and joint outputs also provide ``current_reconstruction`` with the
 observed scene registers and their depth [B,1,Hd,Wd] and BEV logits
 [B,C,Hb,Wb]. When current labels are present, current depth and BEV use
 ``current_depth_weight`` and ``current_bev_weight`` (both default 2.0);
 future depth and BEV use ``depth_weight`` and ``bev_weight`` (both default 1.0).
+
+Depth defaults to a DINO-only feature pyramid: block features ``(3, 7, 11)``
+from the observed front camera are projected to ``depth_fpn_dim=128`` and
+fused from the semantic low-resolution decoder stage upward. The world
+predictor's future scene tokens condition the base ``35x63`` grid, then the
+decoder refines through ``70x126``, ``140x252``, and ``280x504``. These maps
+are optional at runtime, so token-only callers retain a compatible fallback.
+When ``bev_front_intrinsics`` ([B,3,3], in resized-image pixels) and
+``bev_front_camera_to_ego`` ([B,4,4]) are supplied, the same front-camera
+maps are projected at heights 0, 1 and 2 metres into each BEV FPN level before
+fusion. Without both tensors, BEV decoding remains token-only.
 
 Second-stage planning starts with num_candidates independently learned
 candidate queries. They produce N complete initial trajectories [B,N,K,3].

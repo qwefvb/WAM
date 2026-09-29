@@ -10,6 +10,7 @@ from ..config import WAMConfig
 class SceneEncoder(nn.Module):
     def __init__(self, config: WAMConfig) -> None:
         super().__init__()
+        self.config = config
         # Import lazily so world dynamics can be tested without timm/checkpoints.
         from navsim.agents.drivoR.layers.image_encoder.dinov2_lora import ImgEncoder
 
@@ -38,10 +39,37 @@ class SceneEncoder(nn.Module):
         self.hidden_dim = config.hidden_dim
 
     def forward(self, images: torch.Tensor) -> torch.Tensor:
+        tokens, _ = self._encode(images, return_depth_features=False)
+        return tokens
+
+    def forward_with_depth_features(
+        self, images: torch.Tensor
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+        """Encode scene registers plus front-camera DINO feature maps.
+
+        The maps correspond to ``config.depth_feature_blocks`` in ascending
+        transformer-block order and retain the ViT patch grid.
+        """
+        tokens, features = self._encode(images, return_depth_features=True)
+        assert features is not None
+        return tokens, features
+
+    def _encode(
+        self, images: torch.Tensor, *, return_depth_features: bool
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
         if images.ndim != 5 or images.shape[1] != self.num_cameras:
             raise ValueError("images must have shape [B, num_cameras, 3, H, W]")
-        tokens = self.backbone(images, self.scene_embeds.expand(images.shape[0], -1, -1, -1))
+        encoded = self.backbone(
+            images,
+            self.scene_embeds.expand(images.shape[0], -1, -1, -1),
+            return_blocks=(self.config.depth_feature_blocks
+                           if return_depth_features else None),
+        )
+        if return_depth_features:
+            tokens, features = encoded
+        else:
+            tokens, features = encoded, None
         expected = (images.shape[0], self.num_tokens, self.hidden_dim)
         if tuple(tokens.shape) != expected:
             raise RuntimeError(f"scene encoder produced {tuple(tokens.shape)}, expected {expected}")
-        return tokens
+        return tokens, features

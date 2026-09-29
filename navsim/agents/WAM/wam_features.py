@@ -12,7 +12,6 @@ from typing import Any
 import cv2
 import numpy as np
 import torch
-import torch.nn.functional as F
 from PIL import Image
 from shapely import affinity
 from nuplan.common.actor_state.state_representation import StateSE2
@@ -52,7 +51,7 @@ class WAMFeatureBuilder(AbstractFeatureBuilder):
     def compute_features(self, agent_input: AgentInput) -> dict[str, torch.Tensor]:
         cameras = agent_input.cameras[-1]
         width, height = self.config.image_size
-        images = []
+        images, intrinsics, camera_to_ego = [], [], []
         for name in CAMERAS:
             image = getattr(cameras, name).image
             if image is None:
@@ -72,6 +71,20 @@ class WAMFeatureBuilder(AbstractFeatureBuilder):
                 (width, height), resample=Image.Resampling.BILINEAR
             )
             images.append(torch.from_numpy(np.asarray(resized).copy()).permute(2, 0, 1))
+            if (getattr(cameras, name).intrinsics is None or
+                    getattr(cameras, name).camera_to_ego_rotation is None or
+                    getattr(cameras, name).camera_to_ego_translation is None):
+                raise ValueError(f"current-frame {name} calibration is missing")
+            intrinsic = np.asarray(getattr(cameras, name).intrinsics, dtype=np.float32).copy()
+            if intrinsic.shape != (3, 3):
+                raise ValueError(f"current-frame {name} intrinsics must be 3x3")
+            intrinsic[0, (0, 2)] *= width / raw.shape[1]
+            intrinsic[1, (1, 2)] *= height / raw.shape[0]
+            transform = np.eye(4, dtype=np.float32)
+            transform[:3, :3] = getattr(cameras, name).camera_to_ego_rotation
+            transform[:3, 3] = getattr(cameras, name).camera_to_ego_translation
+            intrinsics.append(torch.from_numpy(intrinsic))
+            camera_to_ego.append(torch.from_numpy(transform))
         ego = agent_input.ego_statuses[-1]
         status = torch.as_tensor(np.concatenate((
             np.asarray(ego.ego_pose), np.asarray(ego.ego_velocity),
@@ -80,7 +93,9 @@ class WAMFeatureBuilder(AbstractFeatureBuilder):
         if status.numel() != self.config.ego_dim:
             raise ValueError(f"ego status must contain {self.config.ego_dim} values")
         return {"current_images": torch.stack(images).unsqueeze(0),
-                "current_ego_status": status}
+                "current_ego_status": status,
+                "camera_intrinsics": torch.stack(intrinsics),
+                "camera_to_ego": torch.stack(camera_to_ego)}
 
 
 class WAMTargetBuilder(AbstractTargetBuilder):
@@ -152,15 +167,15 @@ class WAMTargetBuilder(AbstractTargetBuilder):
         array = np.load(path, allow_pickle=False)
         if array.ndim != 2:
             raise ValueError(f"WAM depth label must be 2D: {path}")
+        if tuple(array.shape) != self.config.depth_output_hw:
+            raise ValueError(
+                f"WAM depth label must keep its native {self.config.depth_output_hw} "
+                f"resolution, got {tuple(array.shape)}: {path}"
+            )
         raw = torch.from_numpy(np.asarray(array, dtype=np.float32).copy())[None, None]
         valid = torch.isfinite(raw) & (raw > 0)
         clean = torch.where(valid, raw, torch.zeros_like(raw))
-        size = self.config.depth_output_hw
-        weights = F.interpolate(valid.float(), size=size, mode="bilinear", align_corners=False)
-        values = F.interpolate(clean, size=size, mode="bilinear", align_corners=False)
-        mask = F.interpolate(valid.float(), size=size, mode="nearest") > 0.5
-        depth = torch.where(mask, values / weights.clamp_min(1e-6), torch.zeros_like(values))
-        return depth.squeeze(0), mask.squeeze(0)
+        return clean.squeeze(0), valid.squeeze(0)
 
     def _pixel_points(self, coords: np.ndarray) -> np.ndarray:
         """Return OpenCV (column=y, row=x) coordinates on an x-first map."""

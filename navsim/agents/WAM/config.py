@@ -30,10 +30,15 @@ class WAMConfig:
     comfort: float = 2.0
     ego_dim: int = 11
     step_seconds: float = 0.5
-    depth_query_hw: Tuple[int, int] = (18, 32)
-    depth_output_hw: Tuple[int, int] = (144, 256)
+    depth_query_hw: Tuple[int, int] = (35, 63)
+    depth_output_hw: Tuple[int, int] = (280, 504)
+    depth_fpn_dim: int = 128
+    depth_feature_blocks: Tuple[int, ...] = (3, 7, 11)
     bev_query_hw: Tuple[int, int] = (32, 64)
     bev_output_hw: Tuple[int, int] = (128, 256)
+    bev_fpn_dim: int = 128
+    bev_feature_blocks: Tuple[int, ...] = (3, 7, 11)
+    bev_projection_heights_m: Tuple[float, ...] = (0.0, 1.0, 2.0)
     bev_extent_m: Tuple[float, float, float, float] = (0.0, 32.0, -32.0, 32.0)
     bev_classes: int = 8
 
@@ -50,7 +55,7 @@ class WAMConfig:
                self.memory_registers, self.num_steps, self.num_heads,
                self.predictor_layers, self.memory_layers,
                self.trajectory_layers, self.bev_classes, self.num_candidates,
-               self.score_ffn_dim) < 1:
+               self.score_ffn_dim, self.depth_fpn_dim, self.bev_fpn_dim) < 1:
             raise ValueError("WAM dimensions and layer counts must be positive")
         if min(self.noc, self.dac, self.ddc, self.ttc, self.ep, self.comfort) < 0:
             raise ValueError("score weights must be nonnegative")
@@ -64,6 +69,18 @@ class WAMConfig:
                    self.bev_query_hw, self.bev_output_hw):
             if len(hw) != 2 or min(hw) < 1:
                 raise ValueError("spatial dimensions must be positive (height, width) pairs")
+        if not self.depth_feature_blocks or any(index < 0 for index in self.depth_feature_blocks):
+            raise ValueError("depth_feature_blocks must contain non-negative block indices")
+        if tuple(sorted(set(self.depth_feature_blocks))) != self.depth_feature_blocks:
+            raise ValueError("depth_feature_blocks must be strictly increasing")
+        if not self.bev_feature_blocks or any(index < 0 for index in self.bev_feature_blocks):
+            raise ValueError("bev_feature_blocks must contain non-negative block indices")
+        if tuple(sorted(set(self.bev_feature_blocks))) != self.bev_feature_blocks:
+            raise ValueError("bev_feature_blocks must be strictly increasing")
+        if self.bev_feature_blocks != self.depth_feature_blocks:
+            raise ValueError("BEV and depth feature blocks must match the shared DINO features")
+        if not self.bev_projection_heights_m:
+            raise ValueError("bev_projection_heights_m must not be empty")
 
     @property
     def num_scene_tokens(self) -> int:

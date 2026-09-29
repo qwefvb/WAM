@@ -64,7 +64,9 @@ class timm_ViT(VisionTransformer):
         return self.pos_drop(x)
 
 
-    def forward_features(self, x: torch.Tensor, scene_tokens: torch.Tensor = None, attn_mask: torch.Tensor = None) -> torch.Tensor:
+    def forward_features(self, x: torch.Tensor, scene_tokens: torch.Tensor = None,
+                         attn_mask: torch.Tensor = None,
+                         return_blocks: tuple[int, ...] | None = None) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """Forward pass through feature layers (embeddings, transformer blocks, post-transformer norm)."""
 
         x = self.patch_embed(x)
@@ -72,7 +74,17 @@ class timm_ViT(VisionTransformer):
         x = self.patch_drop(x)
         x = self.norm_pre(x)
 
-        if attn_mask is not None:
+        if return_blocks is not None:
+            requested = tuple(return_blocks)
+            if len(set(requested)) != len(requested) or any(
+                    index < 0 or index >= len(self.blocks) for index in requested):
+                raise ValueError("return_blocks contains an invalid transformer block index")
+            saved = {}
+            for index, blk in enumerate(self.blocks):
+                x = blk(x, attn_mask=attn_mask) if attn_mask is not None else blk(x)
+                if index in requested:
+                    saved[index] = x
+        elif attn_mask is not None:
             # If mask provided, we need to apply blocks one by one
             for blk in self.blocks:
                 x = blk(x, attn_mask=attn_mask)
@@ -82,7 +94,12 @@ class timm_ViT(VisionTransformer):
             x = self.blocks(x)
 
         x = self.norm(x)
-        return x
+        if return_blocks is None:
+            return x
+        # Match the final representation's normalisation for all exported
+        # intermediate patch maps. Transformer blocks retain the same patch
+        # grid, while their semantic level differs.
+        return x, tuple(self.norm(saved[index]) for index in return_blocks)
 
 
 
@@ -246,8 +263,11 @@ class LoRA_ViT_timm(nn.Module):
         for w_B in self.w_Bs:
             nn.init.zeros_(w_B.weight)
 
-    def forward(self, x: Tensor, scene_tokens: torch.Tensor = None) -> Tensor:
-        return self.lora_vit.forward_features(x, scene_tokens)
+    def forward(self, x: Tensor, scene_tokens: torch.Tensor = None,
+                return_blocks: tuple[int, ...] | None = None) -> Tensor | tuple[Tensor, tuple[Tensor, ...]]:
+        return self.lora_vit.forward_features(
+            x, scene_tokens, return_blocks=return_blocks
+        )
 
 
 class ImgEncoder(torch.nn.Module):
@@ -356,7 +376,7 @@ class ImgEncoder(torch.nn.Module):
 
     
     # def forward(self, data_dict):
-    def forward(self, img, scene_tokens):
+    def forward(self, img, scene_tokens, return_blocks: tuple[int, ...] | None = None):
 
 
         B, N, C, H, W = img.size()
@@ -370,13 +390,33 @@ class ImgEncoder(torch.nn.Module):
 
         # model inference
         if self.use_lora:
-            tokens = self.model(img, scene_tokens)
+            encoded = self.model(img, scene_tokens, return_blocks=return_blocks)
         elif self.finetune:
-            tokens = self.model.forward_features(img, scene_tokens)
+            encoded = self.model.forward_features(
+                img, scene_tokens, return_blocks=return_blocks
+            )
         else:
             # self.model.eval()
             # with torch.no_grad():
-            tokens = self.model.forward_features(img, scene_tokens)
+            encoded = self.model.forward_features(
+                img, scene_tokens, return_blocks=return_blocks
+            )
+
+        if return_blocks is None:
+            tokens = encoded
+            depth_features = None
+        else:
+            tokens, intermediate_tokens = encoded
+            base_model = self.model.lora_vit if self.use_lora else self.model
+            patch_h, patch_w = H // self.patch_size, W // self.patch_size
+            patch_start = scene_tokens.shape[1] + base_model.num_prefix_tokens
+            patch_count = patch_h * patch_w
+            depth_features = tuple(
+                self.neck(feature[:, patch_start:patch_start + patch_count]).reshape(
+                    B, N, patch_h, patch_w, -1
+                )[:, 0].permute(0, 3, 1, 2).contiguous()
+                for feature in intermediate_tokens
+            )
 
         if self.use_feature_pooling:
             B_, T, D = tokens.shape  # (B*N, num_tokens, dim)
@@ -406,4 +446,6 @@ class ImgEncoder(torch.nn.Module):
         if not self.focus_front_cam:
             tokens = rearrange(tokens, '(b n) t c -> b (n t) c', b=B, n=N)
 
-        return tokens
+        if depth_features is None:
+            return tokens
+        return tokens, depth_features

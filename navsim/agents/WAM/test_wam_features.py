@@ -40,7 +40,12 @@ class WAMBuilderTest(unittest.TestCase):
 
     def test_current_camera_features_are_uint8_and_have_no_future_inputs(self):
         cameras = SimpleNamespace(**{
-            name: SimpleNamespace(image=np.full((3, 3, 3), index * 30, dtype=np.uint8))
+            name: SimpleNamespace(
+                image=np.full((3, 3, 3), index * 30, dtype=np.uint8),
+                intrinsics=np.array([[3., 0., 1.5], [0., 3., 1.5], [0., 0., 1.]], dtype=np.float32),
+                camera_to_ego_rotation=np.eye(3, dtype=np.float32),
+                camera_to_ego_translation=np.array([index, 0., 0.], dtype=np.float32),
+            )
             for index, name in enumerate(("cam_f0", "cam_b0", "cam_l0", "cam_r0"))
         })
         cameras.cam_r0.image = np.full((3, 3, 3), 0.5, dtype=np.float32)
@@ -51,12 +56,18 @@ class WAMBuilderTest(unittest.TestCase):
         features = WAMFeatureBuilder(self.config).compute_features(
             SimpleNamespace(cameras=[cameras], ego_statuses=[ego])
         )
-        self.assertEqual(set(features), {"current_images", "current_ego_status"})
+        self.assertEqual(set(features), {
+            "current_images", "current_ego_status", "camera_intrinsics", "camera_to_ego",
+        })
         self.assertEqual(features["current_images"].shape, (1, 4, 3, 4, 4))
         self.assertEqual(features["current_images"].dtype, torch.uint8)
         self.assertEqual(features["current_images"][0, 2, 0, 0, 0].item(), 60)
         self.assertEqual(features["current_images"][0, 3, 0, 0, 0].item(), 127)
         self.assertEqual(features["current_ego_status"].shape, (11,))
+        self.assertEqual(features["camera_intrinsics"].shape, (4, 3, 3))
+        self.assertEqual(features["camera_to_ego"].shape, (4, 4, 4))
+        torch.testing.assert_close(features["camera_intrinsics"][0, 0, 0], torch.tensor(4.0))
+        torch.testing.assert_close(features["camera_to_ego"][3, :3, 3], torch.tensor([3., 0., 0.]))
 
     def make_scene(self):
         trajectory = np.stack((np.arange(1, 9, dtype=np.float32) * 2,

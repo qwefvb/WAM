@@ -36,6 +36,8 @@ class Camera:
 
     sensor2lidar_rotation: Optional[npt.NDArray[np.float32]] = None
     sensor2lidar_translation: Optional[npt.NDArray[np.float32]] = None
+    camera_to_ego_rotation: Optional[npt.NDArray[np.float32]] = None
+    camera_to_ego_translation: Optional[npt.NDArray[np.float32]] = None
     intrinsics: Optional[npt.NDArray[np.float32]] = None
     distortion: Optional[npt.NDArray[np.float32]] = None
 
@@ -59,6 +61,8 @@ class Cameras:
         sensor_blobs_path: Path,
         camera_dict: Dict[str, Any],
         sensor_names: List[str],
+        lidar2ego_rotation: Optional[npt.NDArray[np.float32]] = None,
+        lidar2ego_translation: Optional[npt.NDArray[np.float32]] = None,
     ) -> Cameras:
         """
         Load camera dataclass from dictionary.
@@ -68,15 +72,37 @@ class Cameras:
         :return: Cameras dataclass.
         """
 
+        def rotation_matrix(rotation: Any) -> npt.NDArray[np.float32]:
+            """Accept OpenScene's quaternion or an already-materialised matrix."""
+            value = np.asarray(rotation, dtype=np.float32)
+            if value.shape == (3, 3):
+                return value
+            if value.shape == (4,):
+                return Quaternion(*value).rotation_matrix.astype(np.float32)
+            raise ValueError("calibration rotation must be a 3x3 matrix or [w,x,y,z] quaternion")
+
         data_dict: Dict[str, Camera] = {}
+        lidar2ego = np.eye(4, dtype=np.float32)
+        if lidar2ego_rotation is not None:
+            lidar2ego[:3, :3] = rotation_matrix(lidar2ego_rotation)
+        if lidar2ego_translation is not None:
+            lidar2ego[:3, 3] = np.asarray(lidar2ego_translation, dtype=np.float32)
         for camera_name in camera_dict.keys():
             camera_identifier = camera_name.lower()
             if camera_identifier in sensor_names:
                 image_path = sensor_blobs_path / camera_dict[camera_name]["data_path"]
+                sensor2lidar = np.eye(4, dtype=np.float32)
+                sensor2lidar[:3, :3] = rotation_matrix(
+                    camera_dict[camera_name]["sensor2lidar_rotation"]
+                )
+                sensor2lidar[:3, 3] = camera_dict[camera_name]["sensor2lidar_translation"]
+                camera_to_ego = lidar2ego @ sensor2lidar
                 data_dict[camera_identifier] = Camera(
                     image=np.array(Image.open(image_path)),
                     sensor2lidar_rotation=camera_dict[camera_name]["sensor2lidar_rotation"],
                     sensor2lidar_translation=camera_dict[camera_name]["sensor2lidar_translation"],
+                    camera_to_ego_rotation=camera_to_ego[:3, :3],
+                    camera_to_ego_translation=camera_to_ego[:3, 3],
                     intrinsics=camera_dict[camera_name]["cam_intrinsic"],
                     distortion=camera_dict[camera_name]["distortion"],
                 )
@@ -200,6 +226,8 @@ class AgentInput:
                     sensor_blobs_path=sensor_blobs_path,
                     camera_dict=scene_dict_list[frame_idx]["cams"],
                     sensor_names=sensor_names,
+                    lidar2ego_rotation=scene_dict_list[frame_idx].get("lidar2ego_rotation"),
+                    lidar2ego_translation=scene_dict_list[frame_idx].get("lidar2ego_translation"),
                 )
             )
             try:
@@ -468,6 +496,8 @@ class Scene:
                 sensor_blobs_path=sensor_blobs_path,
                 camera_dict=scene_dict_list[frame_idx]["cams"],
                 sensor_names=sensor_names,
+                lidar2ego_rotation=scene_dict_list[frame_idx].get("lidar2ego_rotation"),
+                lidar2ego_translation=scene_dict_list[frame_idx].get("lidar2ego_translation"),
             )
 
             try:

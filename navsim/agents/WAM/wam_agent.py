@@ -162,6 +162,18 @@ class WAMAgent(AbstractAgent):
     def forward(self, features: dict[str, torch.Tensor]) -> dict[str, Any]:
         model = self._require_model()
         observations = self._observations(features)
+        bev_front_intrinsics = features.get("bev_front_intrinsics")
+        bev_front_camera_to_ego = features.get("bev_front_camera_to_ego")
+        if bev_front_intrinsics is None and "camera_intrinsics" in features:
+            camera_intrinsics = features["camera_intrinsics"]
+            if camera_intrinsics.ndim == 5:
+                camera_intrinsics = camera_intrinsics[:, 0]
+            bev_front_intrinsics = camera_intrinsics[:, 0]
+        if bev_front_camera_to_ego is None and "camera_to_ego" in features:
+            camera_to_ego = features["camera_to_ego"]
+            if camera_to_ego.ndim == 5:
+                camera_to_ego = camera_to_ego[:, 0]
+            bev_front_camera_to_ego = camera_to_ego[:, 0]
         if self.stage == "world" and self.training and "future_actions" not in features:
             raise KeyError("world training needs future_actions in features")
         if self.stage == "world" and "future_actions" in features:
@@ -169,6 +181,8 @@ class WAMAgent(AbstractAgent):
                 observations, features["future_actions"],
                 depth_intrinsics=features.get("depth_intrinsics"),
                 current_depth_intrinsics=features.get("current_depth_intrinsics"),
+                bev_front_intrinsics=bev_front_intrinsics,
+                bev_front_camera_to_ego=bev_front_camera_to_ego,
             )
         ego_status = features.get("current_ego_status", features.get("ego_status"))
         if ego_status is None:
@@ -179,10 +193,14 @@ class WAMAgent(AbstractAgent):
                 target_trajectory=features.get("spatial_supervision_trajectory"),
                 depth_intrinsics=features.get("depth_intrinsics"),
                 current_depth_intrinsics=features.get("current_depth_intrinsics"),
+                bev_front_intrinsics=bev_front_intrinsics,
+                bev_front_camera_to_ego=bev_front_camera_to_ego,
             )
         return model.forward_joint(
             observations, ego_status,
             current_depth_intrinsics=features.get("current_depth_intrinsics"),
+            bev_front_intrinsics=bev_front_intrinsics,
+            bev_front_camera_to_ego=bev_front_camera_to_ego,
         )
 
     def forward_with_targets(self, features: dict[str, torch.Tensor],
@@ -270,6 +288,13 @@ class WAMAgent(AbstractAgent):
     def _depth_diagnostics(prefix: str, prediction: torch.Tensor,
                            target: torch.Tensor, valid_mask: torch.Tensor | None,
                            frame_mask: torch.Tensor | None) -> dict[str, torch.Tensor]:
+        """Compute the scale-invariant log-depth metrics used for training.
+
+        ``WAMLoss.depth(relative_depth=True)`` removes the mean log-depth
+        residual independently for every sample (and rollout frame). Apply
+        precisely the same normalization here, so validation reports relative
+        depth quality rather than penalising an arbitrary global scale.
+        """
         if target.ndim == prediction.ndim - 1:
             target = target.unsqueeze(-3)
         if target.shape != prediction.shape:
@@ -285,16 +310,25 @@ class WAMAgent(AbstractAgent):
                                    *([1] * (valid.ndim - frame_mask.ndim))),
                 prediction.shape,
             )
-        predicted = prediction.detach().clamp_min(1e-3)
-        target = target.detach().clamp_min(1e-3)
+        residual = (prediction.detach().clamp_min(1e-3).log()
+                    - target.detach().clamp_min(1e-3).log())
+        residual = torch.where(valid, residual, torch.zeros_like(residual))
+        spatial_dims = (-1, -2, -3)
+        residual = residual - (
+            (residual * valid).sum(dim=spatial_dims, keepdim=True)
+            / valid.sum(dim=spatial_dims, keepdim=True).clamp_min(1)
+        )
         count = valid.sum().clamp_min(1)
-        relative_error = (predicted - target).abs() / target
-        squared_error = (predicted - target).square()
-        ratio = torch.maximum(predicted / target, target / predicted)
+        smooth_l1 = torch.nn.functional.smooth_l1_loss(
+            residual, torch.zeros_like(residual), reduction="none"
+        )
         return {
-            f"diag_{prefix}_depth_abs_rel": (relative_error * valid).sum() / count,
-            f"diag_{prefix}_depth_rmse": ((squared_error * valid).sum() / count).sqrt(),
-            f"diag_{prefix}_depth_delta1": ((ratio < 1.25) & valid).sum() / count,
+            # This is the unweighted depth term in WAMLoss.depth when
+            # relative_depth=True, including its per-frame scale alignment.
+            f"diag_{prefix}_depth_relative_smooth_l1": (smooth_l1 * valid).sum() / count,
+            f"diag_{prefix}_depth_relative_log_rmse": (
+                (residual.square() * valid).sum() / count
+            ).sqrt(),
         }
 
     @staticmethod
