@@ -14,3 +14,5 @@ __pycache__/
 *egg*
 .DS_Store
 /outputs/
+/exp
+/gpu-plan-scorer/refs/nuplan-mini

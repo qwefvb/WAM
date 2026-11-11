@@ -1,8 +1,18 @@
 _target_: navsim.agents.WAM.wam_agent.WAMAgent
-config: {}
+config:
+  # Applied only for stage=joint. Stage=world keeps spatial training enabled.
+  freeze_world_model_in_joint: true
+  planning_adapter_dim: 128
+  planning_adapter_scale: 0.01
 stage: world
 depth_root: null
 depth_split: navtrain
+# Standard PDMS online labels/selection.  Point this at the raw NAVSIM
+# train_metric_cache directory; each scene is read from metric_cache.pkl on demand.
+gpu_pdm_enabled: false
+gpu_pdm_context_root: null
+gpu_pdm_device: cuda
+gpu_pdm_use_for_selection: true
 checkpoint_path: null
 world_checkpoint_path: null
 lr_args:

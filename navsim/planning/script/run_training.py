@@ -161,7 +161,15 @@ def main(cfg: DictConfig) -> None:
     trainer_params = dict(cfg.trainer.params)
     if cfg.get("lightning_logger") is not None:
         trainer_params["logger"] = instantiate(cfg.lightning_logger)
-    trainer = pl.Trainer(**trainer_params, callbacks=agent.get_training_callbacks())
+    callbacks = agent.get_training_callbacks()
+    visualization_cfg = cfg.get("validation_visualization")
+    if (visualization_cfg is not None and visualization_cfg.get("enabled", False)
+            and hasattr(agent, "get_validation_visualization_callback")):
+        callbacks.append(agent.get_validation_visualization_callback(
+            val_data, Path(cfg.output_dir) / "validation_visualizations",
+            visualization_cfg.get("num_scenes", 5)
+        ))
+    trainer = pl.Trainer(**trainer_params, callbacks=callbacks)
 
     if cfg.validation_run:
         logger.info("Starting Validation")

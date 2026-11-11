@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -10,6 +11,7 @@ from torch import nn
 from .modules.action_encoder import ActionEncoder
 from .config import WAMConfig
 from .modules.memory_register import MemoryRegister
+from .modules.planning_adapter import PlanningAdapter
 from .modules.scene_encoder import SceneEncoder
 from .modules.scorer import CandidateScorer
 from .modules.spatial_heads import BEVHead, DepthHead
@@ -22,6 +24,15 @@ class WAMModel(nn.Module):
 
     An injected scene_encoder must map [B,N,3,H,W] to [B,scene_tokens,D].
     """
+
+    WORLD_MODULE_NAMES = (
+        "scene_encoder", "action_encoder", "world_predictor",
+        "memory_register", "depth_head", "bev_head",
+    )
+    PLANNING_MODULE_NAMES = (
+        "planning_scene_adapter", "planning_memory_adapter",
+        "trajectory_decoder", "candidate_scorer",
+    )
 
     def __init__(self, config: WAMConfig | None = None,
                  scene_encoder: nn.Module | None = None) -> None:
@@ -36,9 +47,66 @@ class WAMModel(nn.Module):
         self.bev_head = BEVHead(self.config)
         self.trajectory_decoder = TrajectoryDecoder(self.config)
         self.candidate_scorer = CandidateScorer(self.config)
+        self.planning_scene_adapter = PlanningAdapter(
+            self.config.hidden_dim, self.config.planning_adapter_dim,
+            self.config.planning_adapter_scale,
+        )
+        self.planning_memory_adapter = PlanningAdapter(
+            self.config.hidden_dim, self.config.planning_adapter_dim,
+            self.config.planning_adapter_scale,
+        )
+        self._world_model_frozen = False
+        self._world_requires_grad: dict[str, bool] = {}
+
+    @property
+    def world_model_frozen(self) -> bool:
+        return self._world_model_frozen
+
+    def set_world_model_frozen(self, frozen: bool = True) -> None:
+        """Configure before creating the optimizer; rebuild it after a toggle.
+
+        Unfreezing restores the original per-parameter flags, so pretrained
+        DINO parameters that were already frozen do not become trainable.
+        """
+        if frozen == self._world_model_frozen:
+            return
+        for module_name in self.WORLD_MODULE_NAMES:
+            module = getattr(self, module_name)
+            for name, parameter in module.named_parameters():
+                key = f"{module_name}.{name}"
+                if frozen:
+                    self._world_requires_grad[key] = parameter.requires_grad
+                    parameter.requires_grad_(False)
+                    parameter.grad = None
+                else:
+                    parameter.requires_grad_(self._world_requires_grad[key])
+            module.train(False if frozen else self.training)
+        self._world_model_frozen = frozen
+        if not frozen:
+            self._world_requires_grad.clear()
+
+    def train(self, mode: bool = True) -> WAMModel:
+        super().train(mode)
+        if self.world_model_frozen:
+            for name in self.WORLD_MODULE_NAMES:
+                getattr(self, name).eval()
+        return self
+
+    def _world_grad_context(self):
+        return torch.no_grad() if self.world_model_frozen else nullcontext()
 
     def _encode_history(self, observations: dict[str, torch.Tensor]
                         ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...] | None]:
+        with self._world_grad_context():
+            scene, memory, features = self._encode_history_impl(observations)
+        if self.world_model_frozen:
+            scene, memory = scene.detach(), memory.detach()
+            if features is not None:
+                features = tuple(feature.detach() for feature in features)
+        return scene, memory, features
+
+    def _encode_history_impl(self, observations: dict[str, torch.Tensor]
+                             ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...] | None]:
         depth_features = None
         if "history_registers" in observations:
             history = observations["history_registers"]
@@ -114,11 +182,26 @@ class WAMModel(nn.Module):
                 committed_poses.append(plan[:, step])
                 action_trajectories.append(motion_plan)
                 rollout_actions.append(raw_action)
-            action = self.action_encoder(raw_action)
-            successor = self.world_predictor(scene, memory, action, step)
-            memory = self.memory_register(memory, scene, successor, action)
+            # Only the world step is no-grad when frozen. Query interaction
+            # and both planning adapters below must remain differentiable.
+            with self._world_grad_context():
+                action = self.action_encoder(raw_action)
+                successor = self.world_predictor(scene, memory, action, step)
+                memory = self.memory_register(memory, scene, successor, action)
             if queries is not None:
-                queries = self.trajectory_decoder.interact(queries, memory, step)
+                # Keep the world-model recurrence differentiable, while
+                # preventing trajectory/refinement losses from flowing back
+                # through the memory read into WorldPredictor/MemoryRegister.
+                # The detached tensor is only the trajectory decoder's view;
+                # ``memory`` above is still used by the next rollout step.
+                planning_memory = (
+                    memory.detach()
+                    if self.config.detach_memory_for_trajectory else memory
+                )
+                planning_memory = self.planning_memory_adapter(planning_memory)
+                queries = self.trajectory_decoder.interact(
+                    queries, planning_memory, step
+                )
                 if plan is not None:
                     plan = self.trajectory_decoder.refine(queries, plan)
                     trajectory_intermediates.append(plan)
@@ -126,9 +209,10 @@ class WAMModel(nn.Module):
             memories.append(memory)
             if decode_spatial:
                 intrinsics = None if depth_intrinsics is None else depth_intrinsics[:, step]
-                depths.append(self.depth_head(successor, intrinsics, depth_features))
-                bevs.append(self.bev_head(successor, depth_features,
-                                           bev_front_intrinsics, bev_front_camera_to_ego))
+                with self._world_grad_context():
+                    depths.append(self.depth_head(successor, intrinsics, depth_features))
+                    bevs.append(self.bev_head(successor, depth_features,
+                                             bev_front_intrinsics, bev_front_camera_to_ego))
         result: dict[str, Any] = {
             "registers": torch.stack(predicted, dim=1),
             "memories": torch.stack(memories, dim=1),
@@ -154,16 +238,17 @@ class WAMModel(nn.Module):
                                bev_front_camera_to_ego: torch.Tensor | None = None
                                ) -> dict[str, torch.Tensor]:
         """Preheat the scene registers and both spatial heads."""
-        if hasattr(self.scene_encoder, "forward_with_depth_features"):
-            scene, depth_features = self.scene_encoder.forward_with_depth_features(images)
-        else:
-            scene, depth_features = self.scene_encoder(images), None
-        return {
-            "registers": scene,
-            "depth": self.depth_head(scene, depth_intrinsics, depth_features),
-            "bev": self.bev_head(scene, depth_features, bev_front_intrinsics,
-                                 bev_front_camera_to_ego),
-        }
+        with self._world_grad_context():
+            if hasattr(self.scene_encoder, "forward_with_depth_features"):
+                scene, depth_features = self.scene_encoder.forward_with_depth_features(images)
+            else:
+                scene, depth_features = self.scene_encoder(images), None
+            return {
+                "registers": scene,
+                "depth": self.depth_head(scene, depth_intrinsics, depth_features),
+                "bev": self.bev_head(scene, depth_features, bev_front_intrinsics,
+                                     bev_front_camera_to_ego),
+            }
 
     def _decode_current_reconstruction(
         self, scene: torch.Tensor, current_depth_intrinsics: torch.Tensor | None,
@@ -172,12 +257,13 @@ class WAMModel(nn.Module):
         bev_front_camera_to_ego: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Decode the observed current-frame scene registers."""
-        return {
-            "registers": scene,
-            "depth": self.depth_head(scene, current_depth_intrinsics, depth_features),
-            "bev": self.bev_head(scene, depth_features, bev_front_intrinsics,
-                                 bev_front_camera_to_ego),
-        }
+        with self._world_grad_context():
+            return {
+                "registers": scene,
+                "depth": self.depth_head(scene, current_depth_intrinsics, depth_features),
+                "bev": self.bev_head(scene, depth_features, bev_front_intrinsics,
+                                     bev_front_camera_to_ego),
+            }
 
     def forward_world(self, observations: dict[str, torch.Tensor],
                       future_actions: torch.Tensor, *,
@@ -209,12 +295,19 @@ class WAMModel(nn.Module):
                       bev_front_intrinsics: torch.Tensor | None = None,
                       bev_front_camera_to_ego: torch.Tensor | None = None
                       ) -> dict[str, Any]:
-        """Refine candidates and decode the observed scene registers."""
+        """Refine candidates and optionally roll out recorded actions for labels.
+
+        Candidate rollouts are used for planning losses. When both
+        ``target_trajectory`` and ``future_actions`` are supplied during joint
+        training, the latter drives the separate ``world_supervision`` branch
+        so future depth/BEV labels remain aligned with the recorded scene.
+        """
         scene, initial_memory, depth_features = self._encode_history(observations)
+        planning_scene = self.planning_scene_adapter(scene)
         if ego_status.ndim == 3:
             ego_status = ego_status[:, -1]
         initial_candidates, initial_queries = self.trajectory_decoder.initialize(
-            scene, ego_status
+            planning_scene, ego_status
         )
         batch, candidates, steps, _ = initial_candidates.shape
         if steps != self.config.num_steps:
@@ -253,10 +346,11 @@ class WAMModel(nn.Module):
 
         # Score each detached proposal against the fixed observed scene.
         scoring_trajectory = trajectory.detach()
-        scores, score_logits = self.candidate_scorer(scoring_trajectory, scene)
+        scores, score_logits = self.candidate_scorer(scoring_trajectory, planning_scene)
         selected_index = scores.argmax(dim=1)
         row = torch.arange(batch, device=scores.device)
         result: dict[str, Any] = {
+            "world_model_frozen": self.world_model_frozen,
             "current_reconstruction": self._decode_current_reconstruction(
                 scene, current_depth_intrinsics, depth_features, bev_front_intrinsics,
                 bev_front_camera_to_ego,
@@ -273,27 +367,44 @@ class WAMModel(nn.Module):
         if target_trajectory is not None:
             if target_trajectory.shape != (batch, self.config.num_steps, 3):
                 raise ValueError("target_trajectory must be [B,num_steps,3]")
-            # Candidate identity may differ at each rollout step. Compare the
-            # complete trajectory that yielded that step's action with the
-            # expert, then use its raw action for the spatial rollout.
-            final_round = rounds[-1]
-            action_plans = final_round["action_trajectories"]
-            action_candidates = final_round["rollout_actions"]
-            costs = (action_plans - target_trajectory[:, None, None]).abs().sum(-1).mean(-1)
-            spatial_indices = costs.argmin(dim=1)
-            gather_index = spatial_indices[:, None, :, None].expand(
-                -1, 1, -1, action_candidates.shape[-1]
-            )
-            spatial_actions = action_candidates.gather(1, gather_index).squeeze(1)
-            result["world_supervision"] = self._rollout(
-                scene, initial_memory, spatial_actions,
-                depth_intrinsics=depth_intrinsics,
-                depth_features=depth_features,
-                bev_front_intrinsics=bev_front_intrinsics,
-                bev_front_camera_to_ego=bev_front_camera_to_ego,
-            )
-            result["spatial_supervision_indices"] = spatial_indices
-            result["spatial_supervision_actions"] = spatial_actions
+            if future_actions is not None:
+                # Spatial labels describe the recorded future scene. Keep
+                # this auxiliary world branch on that same recorded action
+                # sequence instead of selecting a different candidate at each
+                # step. Candidate rollouts remain responsible for planning
+                # and trajectory losses below.
+                if future_actions.shape != (batch, self.config.num_steps, 5):
+                    raise ValueError("future_actions must be [B,num_steps,5]")
+                result["world_supervision"] = self._rollout(
+                    scene, initial_memory, future_actions,
+                    depth_intrinsics=depth_intrinsics,
+                    depth_features=depth_features,
+                    bev_front_intrinsics=bev_front_intrinsics,
+                    bev_front_camera_to_ego=bev_front_camera_to_ego,
+                )
+                result["spatial_supervision_actions"] = future_actions
+            else:
+                # Compatibility path for callers that only provide an expert
+                # trajectory. WAMAgent's normal joint training also supplies
+                # future_actions, so it does not use this fallback.
+                final_round = rounds[-1]
+                action_plans = final_round["action_trajectories"]
+                action_candidates = final_round["rollout_actions"]
+                costs = (action_plans - target_trajectory[:, None, None]).abs().sum(-1).mean(-1)
+                spatial_indices = costs.argmin(dim=1)
+                gather_index = spatial_indices[:, None, :, None].expand(
+                    -1, 1, -1, action_candidates.shape[-1]
+                )
+                spatial_actions = action_candidates.gather(1, gather_index).squeeze(1)
+                result["world_supervision"] = self._rollout(
+                    scene, initial_memory, spatial_actions,
+                    depth_intrinsics=depth_intrinsics,
+                    depth_features=depth_features,
+                    bev_front_intrinsics=bev_front_intrinsics,
+                    bev_front_camera_to_ego=bev_front_camera_to_ego,
+                )
+                result["spatial_supervision_indices"] = spatial_indices
+                result["spatial_supervision_actions"] = spatial_actions
         elif future_actions is not None:
             # Compatibility path for callers without an expert trajectory.
             if future_actions.shape != (batch, self.config.num_steps, 5):

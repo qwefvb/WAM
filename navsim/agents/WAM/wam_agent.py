@@ -8,6 +8,7 @@ not provide those labels.
 from __future__ import annotations
 
 import math
+import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -24,13 +25,16 @@ from .wam_features import WAMFeatureBuilder, WAMTargetBuilder
 from .losses import WAMLoss
 from .wam_model import WAMModel
 
+logger = logging.getLogger(__name__)
+
 
 class WAMAgent(AbstractAgent):
     """Train WAM in ``world`` or ``joint`` mode using NAVSIM's trainer.
 
     Stage one (``world``) learns world dynamics from recorded actions, depth
     and BEV. Stage two (``joint``) loads stage-one weights and optimizes
-    planning, scoring and a closest-candidate spatial-supervision branch.
+    planning and scoring through adapters. The transferred world model is
+    frozen by default; recorded-action spatial losses are then logged only.
     ``world_checkpoint_path`` is a model-weight transfer, whereas Lightning's
     ``train_ckpt_path`` resumes an entire training run.
     """
@@ -51,6 +55,10 @@ class WAMAgent(AbstractAgent):
         target_builders: Sequence | None = None,
         depth_root: str | None = None,
         depth_split: str = "navtrain",
+        gpu_pdm_enabled: bool = False,
+        gpu_pdm_context_root: str | None = None,
+        gpu_pdm_device: str = "cuda",
+        gpu_pdm_use_for_selection: bool = True,
         sensor_config: SensorConfig | None = None,
         progress_bar: bool = True,
         build_model: bool = True,
@@ -73,7 +81,24 @@ class WAMAgent(AbstractAgent):
         # Dataset caching needs only the builders. Avoid loading DINO in every
         # cache worker; normal training/inference keeps the default True.
         self._wam_model = WAMModel(config) if build_model else None
-        self.loss = loss if loss is not None else WAMLoss()
+        if self._wam_model is not None:
+            self._wam_model.set_world_model_frozen(
+                stage == "joint" and config.freeze_world_model_in_joint
+            )
+            # Stage-one spatial training never uses planning parameters.
+            for name in self._wam_model.PLANNING_MODULE_NAMES:
+                getattr(self._wam_model, name).requires_grad_(stage == "joint")
+        self.loss = loss if loss is not None else WAMLoss(
+            depth_weight=config.depth_weight,
+            bev_weight=config.bev_weight,
+            trajectory_weight=config.trajectory_weight,
+            inter_weight=config.inter_weight,
+            prev_weight=config.prev_weight,
+            score_weight=config.score_weight,
+            score_component_weight=config.score_component_weight,
+            current_depth_weight=config.current_depth_weight,
+            current_bev_weight=config.current_bev_weight,
+        )
         self._lr_args = dict(lr_args or {"name": "AdamW", "base_lr": 5e-4,
                                       "base_batch_size": 64})
         self.scheduler_args = scheduler_args
@@ -87,8 +112,28 @@ class WAMAgent(AbstractAgent):
         self._sensor_config = sensor_config
         self.progress_bar = progress_bar
         self._checkpoint_path = checkpoint_path
+        self._gpu_pdm_scorer = None
+        self._gpu_pdm_use_for_selection = gpu_pdm_use_for_selection
+        if gpu_pdm_enabled or gpu_pdm_context_root is not None:
+            if stage != "joint":
+                raise ValueError("GPU PDMS online scoring is only valid for the joint stage")
+            if gpu_pdm_context_root is None:
+                raise ValueError("gpu_pdm_context_root is required when GPU PDMS is enabled")
+            from .gpu_pdm_scorer import WAMOnlinePDMScorer
+            self._gpu_pdm_scorer = WAMOnlinePDMScorer(
+                gpu_pdm_context_root, device=gpu_pdm_device,
+                source_interval=config.step_seconds,
+                horizon=config.num_steps * config.step_seconds,
+            )
         if world_checkpoint_path:
             self._load_model_weights(world_checkpoint_path)
+        if self._wam_model is not None:
+            logger.info(
+                "WAM stage=%s, world_model_frozen=%s, trainable_parameters=%d",
+                stage, self._wam_model.world_model_frozen,
+                sum(parameter.numel() for parameter in self._wam_model.parameters()
+                    if parameter.requires_grad),
+            )
 
     def _require_model(self) -> WAMModel:
         """Return the training model, or explain why a cache-only agent cannot run it."""
@@ -120,7 +165,59 @@ class WAMAgent(AbstractAgent):
                            if key in model.state_dict()}
         if not model_state:
             raise ValueError(f"no WAM model weights found in {path}")
-        model.load_state_dict(model_state, strict=True)
+
+        # World-stage checkpoints contain the complete WAMModel state, even
+        # though the trajectory decoder is not used by world training.  This
+        # includes candidate_queries, whose shape is tied to the number of
+        # planning candidates.  Let a joint run change that number by keeping
+        # the freshly initialized parameter and still validate every other
+        # checkpoint parameter strictly.
+        current_state = model.state_dict()
+        reinitialized_keys = set()
+        adapter_keys = {key for key in current_state if key.startswith(
+            ("planning_scene_adapter.", "planning_memory_adapter.")
+        )}
+        # Legacy checkpoints have neither adapter. Permit only that complete
+        # absence; a partially missing adapter remains a checkpoint error.
+        if adapter_keys.isdisjoint(model_state):
+            reinitialized_keys.update(adapter_keys)
+        shape_mismatches = []
+        filtered_state = {}
+        for key, value in model_state.items():
+            if key not in current_state:
+                filtered_state[key] = value
+                continue
+            if tuple(value.shape) != tuple(current_state[key].shape):
+                if key == "trajectory_decoder.candidate_queries":
+                    reinitialized_keys.add(key)
+                    continue
+                shape_mismatches.append(
+                    f"{key}: checkpoint {tuple(value.shape)} != "
+                    f"model {tuple(current_state[key].shape)}"
+                )
+            filtered_state[key] = value
+
+        if shape_mismatches:
+            raise RuntimeError(
+                "checkpoint has incompatible parameter shapes:\n  "
+                + "\n  ".join(shape_mismatches)
+            )
+
+        result = model.load_state_dict(filtered_state, strict=False)
+        unexpected = set(result.unexpected_keys)
+        missing = set(result.missing_keys) - reinitialized_keys
+        if unexpected or missing:
+            details = []
+            if missing:
+                details.append(f"missing keys: {sorted(missing)}")
+            if unexpected:
+                details.append(f"unexpected keys: {sorted(unexpected)}")
+            raise RuntimeError("checkpoint does not match WAMModel: " + "; ".join(details))
+        if reinitialized_keys:
+            logger.info(
+                "Initialized new or shape-dependent planning parameters: %s",
+                ", ".join(sorted(reinitialized_keys)),
+            )
 
     def get_sensor_config(self) -> SensorConfig:
         if self._sensor_config is not None:
@@ -188,20 +285,73 @@ class WAMAgent(AbstractAgent):
         if ego_status is None:
             raise KeyError("joint planning needs current_ego_status or ego_status")
         if self.stage == "joint" and "spatial_supervision_trajectory" in features:
-            return model.forward_joint(
+            predictions = model.forward_joint(
                 observations, ego_status,
+                future_actions=features.get("future_actions"),
                 target_trajectory=features.get("spatial_supervision_trajectory"),
                 depth_intrinsics=features.get("depth_intrinsics"),
                 current_depth_intrinsics=features.get("current_depth_intrinsics"),
                 bev_front_intrinsics=bev_front_intrinsics,
                 bev_front_camera_to_ego=bev_front_camera_to_ego,
             )
-        return model.forward_joint(
-            observations, ego_status,
-            current_depth_intrinsics=features.get("current_depth_intrinsics"),
-            bev_front_intrinsics=bev_front_intrinsics,
-            bev_front_camera_to_ego=bev_front_camera_to_ego,
+        else:
+            predictions = model.forward_joint(
+                observations, ego_status,
+                current_depth_intrinsics=features.get("current_depth_intrinsics"),
+                bev_front_intrinsics=bev_front_intrinsics,
+                bev_front_camera_to_ego=bev_front_camera_to_ego,
+            )
+        return self._attach_gpu_pdm_scores(predictions, features)
+
+    def _attach_gpu_pdm_scores(self, predictions: dict[str, Any],
+                               features: Mapping[str, Any]) -> dict[str, Any]:
+        """Score final candidates online and optionally select by standard PDMS."""
+        if self._gpu_pdm_scorer is None:
+            return predictions
+        # Keep the learned scorer's choice before optionally replacing it with
+        # the oracle/online-PDMS choice below.  The diagnostic answers the
+        # useful question: where did the learned top1 land when candidates
+        # are ordered by their actual PDMS values?
+        scorer_selected_index = predictions["selected_index"]
+        tokens = features.get("scenario_token")
+        if tokens is None:
+            raise KeyError("GPU PDMS scoring requires Dataset's scenario_token feature")
+        if isinstance(tokens, str):
+            tokens = [tokens]
+        with torch.no_grad():
+            pdm = self._gpu_pdm_scorer.score(
+                predictions["candidate_trajectories"], tokens,
+            )
+        predictions["pdm_score"] = pdm["final"]
+        predictions["pdm_subscores"] = pdm["candidate_subscores"]
+        predictions["pdm_global_trajectories"] = pdm["global_trajectory"]
+        predictions["pdm_selected_index"] = pdm["final"].argmax(dim=1)
+        predictions["pdm_scorer_selected_index"] = scorer_selected_index
+        predictions["pdm_top1_true_pdm_rank"] = self._rank_in_scores(
+            pdm["final"], scorer_selected_index,
         )
+        if self._gpu_pdm_use_for_selection:
+            row = torch.arange(
+                predictions["candidate_trajectories"].shape[0],
+                device=predictions["candidate_trajectories"].device,
+            )
+            predictions["trajectory"] = predictions["candidate_trajectories"][
+                row, predictions["pdm_selected_index"]
+            ]
+            predictions["selected_index"] = predictions["pdm_selected_index"]
+        return predictions
+
+    @staticmethod
+    def _rank_in_scores(scores: torch.Tensor,
+                        selected_index: torch.Tensor) -> torch.Tensor:
+        """Return 1-based descending rank, with equal scores sharing rank."""
+        if scores.ndim != 2:
+            raise ValueError("scores must have shape [B,N]")
+        if selected_index.shape != (scores.shape[0],):
+            raise ValueError("selected_index must have shape [B]")
+        selected_index = selected_index.to(device=scores.device, dtype=torch.long)
+        selected_scores = scores.gather(1, selected_index[:, None])
+        return (scores > selected_scores).sum(dim=1) + 1
 
     def forward_with_targets(self, features: dict[str, torch.Tensor],
                              targets: dict[str, torch.Tensor]) -> dict[str, Any]:
@@ -213,10 +363,13 @@ class WAMAgent(AbstractAgent):
         else:
             if "trajectory" not in targets:
                 raise KeyError("joint training needs trajectory in targets")
+            if "future_actions" not in targets:
+                raise KeyError("joint training needs future_actions in targets")
             supervised_features = {
                 **features,
                 # Never present on the ordinary inference path.
                 "spatial_supervision_trajectory": targets["trajectory"],
+                "future_actions": targets["future_actions"],
             }
         return self.forward(supervised_features)
 
@@ -228,6 +381,11 @@ class WAMAgent(AbstractAgent):
                 raise KeyError("world training needs future_depth or future_bev targets")
         elif "trajectory" not in targets:
             raise KeyError("joint training needs trajectory target")
+        # GPU PDMS labels are computed for exactly the same refined candidate
+        # tensor that the joint forward exposed.  Keep them out of the dataset
+        # cache so candidate labels cannot become stale after a model update.
+        if "pdm_subscores" in predictions and "candidate_subscores" not in targets:
+            targets = {**targets, "candidate_subscores": predictions["pdm_subscores"].detach()}
         losses = self.loss(predictions, targets)
         # AgentLightningModule logs every item returned here. Keep diagnostics
         # out of ``losses`` so they cannot accidentally affect the optimized
@@ -238,8 +396,7 @@ class WAMAgent(AbstractAgent):
                 **{key: value for key, value in losses.items() if key != "total"},
                 **diagnostics}
 
-    @staticmethod
-    def _spatial_diagnostics(predictions: dict[str, Any],
+    def _spatial_diagnostics(self, predictions: dict[str, Any],
                              targets: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Return logged-only BEV segmentation and depth diagnostics.
 
@@ -252,26 +409,30 @@ class WAMAgent(AbstractAgent):
         with torch.no_grad():
             current = predictions.get("current_reconstruction")
             if current is not None:
-                diagnostics.update(WAMAgent._spatial_metric_values(
+                diagnostics.update(self._spatial_metric_values(
                     "current", current, targets,
                 ))
             world = (predictions.get("world_supervision")
                      if "trajectory" in predictions else predictions)
             if world is not None and ("depth" in world or "bev" in world):
-                diagnostics.update(WAMAgent._spatial_metric_values(
+                diagnostics.update(self._spatial_metric_values(
                     "future", world, targets,
                 ))
+            true_pdm_rank = predictions.get("pdm_top1_true_pdm_rank")
+            if true_pdm_rank is not None:
+                diagnostics["diag_pdm_top1_true_pdm_rank"] = (
+                    true_pdm_rank.float().mean()
+                )
         return diagnostics
 
-    @staticmethod
-    def _spatial_metric_values(prefix: str, prediction: dict[str, torch.Tensor],
+    def _spatial_metric_values(self, prefix: str, prediction: dict[str, torch.Tensor],
                                targets: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Compute metrics for either current reconstruction or future rollout."""
         result: dict[str, torch.Tensor] = {}
         depth_target_key = f"{prefix}_depth"
         bev_target_key = f"{prefix}_bev"
         if "depth" in prediction and depth_target_key in targets:
-            result.update(WAMAgent._depth_diagnostics(
+            result.update(self._depth_diagnostics(
                 prefix, prediction["depth"], targets[depth_target_key],
                 targets.get(f"{prefix}_depth_valid_mask"),
                 targets.get("frame_valid_mask") if prefix == "future" else None,
@@ -284,16 +445,15 @@ class WAMAgent(AbstractAgent):
             ))
         return result
 
-    @staticmethod
-    def _depth_diagnostics(prefix: str, prediction: torch.Tensor,
+    def _depth_diagnostics(self, prefix: str, prediction: torch.Tensor,
                            target: torch.Tensor, valid_mask: torch.Tensor | None,
                            frame_mask: torch.Tensor | None) -> dict[str, torch.Tensor]:
-        """Compute the scale-invariant log-depth metrics used for training.
+        """Compute relative-depth quality metrics with per-frame alignment.
 
-        ``WAMLoss.depth(relative_depth=True)`` removes the mean log-depth
-        residual independently for every sample (and rollout frame). Apply
-        precisely the same normalization here, so validation reports relative
-        depth quality rather than penalising an arbitrary global scale.
+        SILog follows the configured training definition.  For the remaining
+        metrics, shift log prediction by its mean valid-pixel log residual for
+        each sample and rollout frame.  This removes arbitrary global scale
+        while retaining relative depth and local geometry errors.
         """
         if target.ndim == prediction.ndim - 1:
             target = target.unsqueeze(-3)
@@ -310,25 +470,54 @@ class WAMAgent(AbstractAgent):
                                    *([1] * (valid.ndim - frame_mask.ndim))),
                 prediction.shape,
             )
-        residual = (prediction.detach().clamp_min(1e-3).log()
-                    - target.detach().clamp_min(1e-3).log())
-        residual = torch.where(valid, residual, torch.zeros_like(residual))
+        log_error = (prediction.detach().clamp_min(1e-3).log()
+                     - target.detach().clamp_min(1e-3).log())
+        log_error = torch.where(valid, log_error, torch.zeros_like(log_error))
         spatial_dims = (-1, -2, -3)
-        residual = residual - (
-            (residual * valid).sum(dim=spatial_dims, keepdim=True)
-            / valid.sum(dim=spatial_dims, keepdim=True).clamp_min(1)
+        count = valid.sum(dim=spatial_dims)
+        safe_count = count.clamp_min(1).to(log_error.dtype)
+        mean_error = log_error.sum(dim=spatial_dims) / safe_count
+        mean_squared_error = log_error.square().sum(dim=spatial_dims) / safe_count
+        scale_term = self.loss.silog_lambda if self.loss.relative_depth else 0.0
+        silog_variance = (
+            mean_squared_error - scale_term * mean_error.square()
+        ).clamp_min(0)
+        epsilon = torch.finfo(log_error.dtype).eps
+        silog_per_frame = (silog_variance + epsilon).sqrt() - epsilon ** 0.5
+        valid_frames = count > 0
+        silog = (silog_per_frame * valid_frames).sum() / valid_frames.sum().clamp_min(1)
+
+        aligned_log_error = log_error - mean_error.reshape(
+            *mean_error.shape, *([1] * len(spatial_dims))
         )
-        count = valid.sum().clamp_min(1)
-        smooth_l1 = torch.nn.functional.smooth_l1_loss(
-            residual, torch.zeros_like(residual), reduction="none"
+        aligned_prediction = prediction.detach().clamp_min(1e-3) * torch.exp(
+            -mean_error.reshape(*mean_error.shape, *([1] * len(spatial_dims)))
         )
+        # Invalid targets may be NaN. Substitute a benign value before the
+        # arithmetic below because NaN * False would still be NaN.
+        safe_target = torch.where(valid, target.detach(), torch.ones_like(target))
+        valid_count = valid.sum().clamp_min(1).to(log_error.dtype)
+        aligned_abs_rel = (
+            ((aligned_prediction - safe_target).abs() / safe_target) * valid
+        ).sum() / valid_count
+        depth_ratio = torch.maximum(
+            aligned_prediction / safe_target, safe_target / aligned_prediction,
+        )
+        aligned_delta1 = ((depth_ratio < 1.25) & valid).sum() / valid_count
+
+        horizontal_error = aligned_log_error[..., :, 1:] - aligned_log_error[..., :, :-1]
+        horizontal_valid = valid[..., :, 1:] & valid[..., :, :-1]
+        vertical_error = aligned_log_error[..., 1:, :] - aligned_log_error[..., :-1, :]
+        vertical_valid = valid[..., 1:, :] & valid[..., :-1, :]
+        gradient = (
+            (horizontal_error.abs() * horizontal_valid).sum()
+            + (vertical_error.abs() * vertical_valid).sum()
+        ) / (horizontal_valid.sum() + vertical_valid.sum()).clamp_min(1).to(log_error.dtype)
         return {
-            # This is the unweighted depth term in WAMLoss.depth when
-            # relative_depth=True, including its per-frame scale alignment.
-            f"diag_{prefix}_depth_relative_smooth_l1": (smooth_l1 * valid).sum() / count,
-            f"diag_{prefix}_depth_relative_log_rmse": (
-                (residual.square() * valid).sum() / count
-            ).sqrt(),
+            f"diag_{prefix}_depth_silog": silog,
+            f"diag_{prefix}_depth_aligned_abs_rel": aligned_abs_rel,
+            f"diag_{prefix}_depth_aligned_delta1": aligned_delta1,
+            f"diag_{prefix}_depth_aligned_log_gradient": gradient,
         }
 
     @staticmethod
@@ -382,7 +571,10 @@ class WAMAgent(AbstractAgent):
                           "AdamW": torch.optim.AdamW}.get(args["name"])
         if optimizer_type is None:
             raise ValueError("optimizer must be Adam or AdamW")
-        optimizer = optimizer_type(model.parameters(), lr=lr)
+        optimizer = optimizer_type(
+            (parameter for parameter in model.parameters() if parameter.requires_grad),
+            lr=lr,
+        )
         if self.scheduler_args is None:
             return [optimizer]
         scheduler_args = (OmegaConf.to_container(self.scheduler_args, resolve=True)
@@ -414,3 +606,9 @@ class WAMAgent(AbstractAgent):
                     every_n_epochs=1,
                 ),
                 LearningRateMonitor(logging_interval="step")]
+
+    def get_validation_visualization_callback(self, dataset: Any, output_dir: str | Path,
+                                              num_scenes: int = 5):
+        """Create the optional fixed-sample validation renderer."""
+        from .validation_visualization_callback import WAMValidationVisualizationCallback
+        return WAMValidationVisualizationCallback(dataset, output_dir, num_scenes)

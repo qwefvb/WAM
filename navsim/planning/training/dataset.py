@@ -76,7 +76,12 @@ class CacheOnlyDataset(torch.utils.data.Dataset):
         :param idx: index of sample to load.
         :return: tuple of feature and target dictionary
         """
-        return self._load_scene_with_token(self.tokens[idx])
+        token = self.tokens[idx]
+        features, targets = self._load_scene_with_token(token)
+        # CacheOnlyDataset bypasses Dataset.__getitem__, so preserve the
+        # metadata that online GPU PDMS scoring needs when loading old caches.
+        features["scenario_token"] = token
+        return features, targets
 
     @staticmethod
     def _load_valid_caches(

@@ -1,4 +1,6 @@
 # code adapted from https://github.com/mrabiabrn/robustbev
+from __future__ import annotations
+
 #
 
 import math

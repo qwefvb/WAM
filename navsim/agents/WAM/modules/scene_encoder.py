@@ -1,5 +1,7 @@
 """Extract the *output* of DrivoR's learned scene registers per frame."""
 
+from __future__ import annotations
+
 import torch
 from torch import nn
 from omegaconf import OmegaConf

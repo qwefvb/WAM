@@ -410,7 +410,12 @@ def get_all_rows_with_value(
     :param desired_value: key which is compared with the values of column_label entry.
     :return: a subset of the original GeoDataFrame containing the matching key.
     """
-    return elements.iloc[np.where(elements[column_label].to_numpy().astype(int) == int(desired_value))]
+    # Baseline paths belong to either a lane or a lane connector, so the
+    # other foreign-key column is null. Exclude null IDs before casting.
+    column = elements[column_label]
+    valid_positions = np.flatnonzero(column.notna().to_numpy())
+    values = column.iloc[valid_positions].to_numpy().astype(int)
+    return elements.iloc[valid_positions[values == int(desired_value)]]
 
 
 def get_row_with_value(elements: gpd.geodataframe.GeoDataFrame, column_label: str, desired_value: str) -> pd.Series:

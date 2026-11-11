@@ -1,1 +1,1 @@
-tensorboard --logdir="./exp/wam/wam_stage1_world/lightning_logs/version_3" --host 127.0.0.1 --port 6006
+tensorboard --logdir="./exp/wam/wam_stage2_joint/lightning_logs/version_3" --host 127.0.0.1 --port 6006

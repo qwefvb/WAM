@@ -248,22 +248,34 @@ class BEVHead(nn.Module):
                        camera_to_ego: torch.Tensor, hw: tuple[int, int]) -> torch.Tensor:
         """Sample a front-camera feature map at multi-height ego-BEV points."""
         b, _, _, _ = feature.shape
-        coords = self._coords(b, hw, feature.device, feature.dtype).reshape(b, *hw, 2)
-        heights = torch.as_tensor(self.heights, device=feature.device, dtype=feature.dtype)
+        # Keep camera geometry in FP32.  BEV cells behind the camera have a
+        # non-positive projected depth; doing the division in FP16 can turn
+        # their temporary pixel coordinates into +/-Inf before they are
+        # masked out below.
+        geometry_dtype = torch.float32
+        coords = self._coords(b, hw, feature.device, geometry_dtype).reshape(b, *hw, 2)
+        heights = torch.as_tensor(self.heights, device=feature.device, dtype=geometry_dtype)
         points = torch.cat((coords[..., None, :].expand(-1, -1, -1, len(heights), -1),
                             heights.view(1, 1, 1, -1, 1).expand(b, *hw, -1, -1),
-                            torch.ones((b, *hw, len(heights), 1), device=feature.device, dtype=feature.dtype)), -1)
-        ego_to_camera = torch.linalg.inv(camera_to_ego.to(dtype=feature.dtype))
+                            torch.ones((b, *hw, len(heights), 1), device=feature.device, dtype=geometry_dtype)), -1)
+        ego_to_camera = torch.linalg.inv(camera_to_ego.float())
         camera = torch.einsum("bij,bhwmj->bhwmi", ego_to_camera, points)
-        pixels = torch.einsum("bij,bhwmj->bhwmi", intrinsics.to(dtype=feature.dtype), camera[..., :3])
+        pixels = torch.einsum("bij,bhwmj->bhwmi", intrinsics.float(), camera[..., :3])
         depth = pixels[..., 2]
-        uv = pixels[..., :2] / depth[..., None].clamp_min(1e-6)
+        safe_depth = torch.where(depth > 1e-6, depth, torch.ones_like(depth))
+        uv = pixels[..., :2] / safe_depth[..., None]
         image_h, image_w = self.image_hw
-        valid = ((depth > 1e-6) & (uv[..., 0] >= 0) & (uv[..., 0] < image_w) &
+        valid = (torch.isfinite(depth) & torch.isfinite(uv).all(dim=-1) &
+                 (depth > 1e-6) & (uv[..., 0] >= 0) & (uv[..., 0] < image_w) &
                  (uv[..., 1] >= 0) & (uv[..., 1] < image_h))
         grid = torch.stack(((uv[..., 0] + .5) / image_w * 2 - 1,
                             (uv[..., 1] + .5) / image_h * 2 - 1), -1)
-        sampled = F.grid_sample(feature, grid.reshape(b, hw[0], hw[1] * len(heights), 2),
+        # grid_sample sees the grid before the validity mask is applied to its
+        # output.  Give invalid points a finite, out-of-image coordinate so
+        # they cannot feed Inf/NaN into a CUDA sampling kernel.
+        grid = torch.where(valid[..., None], grid, torch.full_like(grid, 2.0))
+        grid = torch.nan_to_num(grid, nan=2.0, posinf=2.0, neginf=-2.0)
+        sampled = F.grid_sample(feature, grid.to(dtype=feature.dtype).reshape(b, hw[0], hw[1] * len(heights), 2),
                                 mode="bilinear", padding_mode="zeros", align_corners=False)
         sampled = sampled.reshape(b, self.fpn_dim, hw[0], hw[1], len(heights))
         valid = valid[:, None].to(sampled.dtype)

@@ -20,7 +20,16 @@ class WAMConfig:
     memory_layers: int = 2
     trajectory_layers: int = 2
     refinement_rounds: int = 1
-    num_candidates: int = 8
+    # WAMAgent applies this only in stage="joint". Direct WAMModel callers
+    # can configure the same boundary with set_world_model_frozen().
+    freeze_world_model_in_joint: bool = True
+    planning_adapter_dim: int = 128
+    planning_adapter_scale: float = 0.01
+    # Planning queries may read imagined memory without allowing planning
+    # losses to update the world model through that read path. The recurrent
+    # memory itself remains attached for the next world-model rollout step.
+    detach_memory_for_trajectory: bool = True
+    num_candidates: int = 64
     score_ffn_dim: int = 1024
     noc: float = 1.0
     dac: float = 1.0
@@ -42,6 +51,19 @@ class WAMConfig:
     bev_extent_m: Tuple[float, float, float, float] = (0.0, 32.0, -32.0, 32.0)
     bev_classes: int = 8
 
+    # Loss weights. These mirror DrivoR's effective planning configuration:
+    # only the final proposal set is supervised and candidate diversity is
+    # disabled. Depth/BEV weights remain WAM-specific world-model terms.
+    depth_weight: float = 0.5
+    bev_weight: float = 0.5
+    trajectory_weight: float = 1.0
+    inter_weight: float = 0.0
+    prev_weight: float = 0.0
+    score_weight: float = 1.0
+    score_component_weight: float = 6.0
+    current_depth_weight: float = 1.0
+    current_bev_weight: float = 1.0
+
     image_size: Tuple[int, int] = (1148, 672)
     image_model_name: str = "timm/vit_small_patch14_reg4_dinov2.lvd142m"
     image_model_weights: Optional[str] = "weights/vit_small_patch14_reg4_dinov2.lvd142m/model.safetensors"
@@ -55,10 +77,18 @@ class WAMConfig:
                self.memory_registers, self.num_steps, self.num_heads,
                self.predictor_layers, self.memory_layers,
                self.trajectory_layers, self.bev_classes, self.num_candidates,
-               self.score_ffn_dim, self.depth_fpn_dim, self.bev_fpn_dim) < 1:
+               self.score_ffn_dim, self.depth_fpn_dim, self.bev_fpn_dim,
+               self.planning_adapter_dim) < 1:
             raise ValueError("WAM dimensions and layer counts must be positive")
+        if not self.planning_adapter_scale > 0:
+            raise ValueError("planning_adapter_scale must be positive")
         if min(self.noc, self.dac, self.ddc, self.ttc, self.ep, self.comfort) < 0:
             raise ValueError("score weights must be nonnegative")
+        if min(self.depth_weight, self.bev_weight, self.trajectory_weight,
+               self.inter_weight, self.prev_weight, self.score_weight,
+               self.score_component_weight, self.current_depth_weight,
+               self.current_bev_weight) < 0:
+            raise ValueError("loss weights must be nonnegative")
         if self.ttc + self.ep + self.comfort <= 0:
             raise ValueError("at least one additive score weight must be positive")
         if self.hidden_dim % self.num_heads:

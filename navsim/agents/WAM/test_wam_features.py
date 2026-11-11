@@ -144,10 +144,11 @@ class WAMBuilderTest(unittest.TestCase):
                            bev_query_hw=(2, 4), bev_output_hw=(4, 8))
         head = BEVHead(config)
         seen = []
-        def capture(tokens, coords):
+        projection = head.coord_proj.forward
+        def capture(coords):
             seen.append(coords.detach().clone())
-            return torch.zeros(tokens.shape[0], 8, 4, 8)
-        with patch.object(head.decoder, "forward", side_effect=capture):
+            return projection(coords)
+        with patch.object(head.coord_proj, "forward", side_effect=capture):
             head(torch.zeros(1, 4, 16))
         torch.testing.assert_close(
             seen[0][0, :, 0].reshape(2, 4),

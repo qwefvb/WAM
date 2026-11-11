@@ -346,8 +346,15 @@ class WAMLoss(nn.Module):
                     output["bev"], targets["bev"],
                     targets.get("bev_valid_mask"),
                 ) * self.bev_weight
+        optimized_losses = losses
+        if output.get("world_model_frozen", False):
+            # Keep spatial losses visible to the logger without including
+            # them (even as zero-weight terms) in the planning objective.
+            spatial_keys = {"current_depth", "current_bev", "depth", "bev"}
+            optimized_losses = {key: value for key, value in losses.items()
+                                if key not in spatial_keys}
         losses["total"] = (
-            torch.stack(list(losses.values())).sum()
-            if losses else reference.sum() * 0
+            torch.stack(list(optimized_losses.values())).sum()
+            if optimized_losses else reference.sum() * 0
         )
         return losses

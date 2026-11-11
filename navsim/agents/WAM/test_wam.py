@@ -25,9 +25,11 @@ def tiny_model():
     config = WAMConfig(
         num_cameras=2, registers_per_camera=2, hidden_dim=16,
         memory_registers=4, num_steps=2, num_heads=4,
+        num_candidates=4, planning_adapter_dim=8,
         predictor_layers=1, memory_layers=1, trajectory_layers=1,
         depth_query_hw=(2, 3), depth_output_hw=(4, 6),
         bev_query_hw=(2, 3), bev_output_hw=(4, 6), bev_classes=3,
+        depth_feature_blocks=(3, 7), bev_feature_blocks=(3, 7),
     )
     return WAMModel(config, scene_encoder=TinyEncoder())
 
@@ -39,6 +41,8 @@ class WAMBehaviorTest(unittest.TestCase):
 
     def test_planning_gradient_reaches_world_model(self):
         model = tiny_model()
+        # Keep the legacy connected path covered as an explicit opt-in.
+        model.config.detach_memory_for_trajectory = False
         observations = {"current_images": torch.randn(2, 1, 2, 3, 8, 8)}
         output = model(observations, torch.randn(2, 11))
         self.assertEqual(tuple(output["trajectory"].shape), (2, 2, 3))
@@ -59,6 +63,137 @@ class WAMBehaviorTest(unittest.TestCase):
             output["trajectory"],
             output["candidate_trajectories"][row, output["selected_index"]],
         )
+
+    def test_planning_memory_is_detached_by_default(self):
+        model = tiny_model()
+        observations = {"current_images": torch.randn(2, 1, 2, 3, 8, 8)}
+        output = model(observations, torch.randn(2, 11))
+        loss = WAMLoss(score_weight=0, inter_weight=0, prev_weight=0)(
+            output, {"trajectory": torch.randn(2, 2, 3)}
+        )["total"]
+        loss.backward()
+        self.assertIsNone(
+            model.world_predictor.blocks[0].cross_attn.in_proj_weight.grad
+        )
+        self.assertIsNone(model.memory_register.initial.grad)
+        self.assertIsNone(model.action_encoder.net[0].weight.grad)
+        self.assertIsNotNone(model.trajectory_decoder.refine_head.weight.grad)
+
+    def test_frozen_world_survives_planning_updates_with_identical_spatial_outputs(self):
+        class StatefulEncoder(TinyEncoder):
+            def __init__(self):
+                super().__init__()
+                self.norm = nn.BatchNorm1d(16)
+                self.dropout = nn.Dropout(0.5)
+
+            def forward(self, images):
+                tokens = super().forward(images)
+                return self.dropout(self.norm(tokens.transpose(1, 2)).transpose(1, 2))
+
+        torch.manual_seed(4)
+        model = WAMModel(tiny_model().config, scene_encoder=StatefulEncoder()).eval()
+        observations = {"current_images": torch.randn(2, 1, 2, 3, 8, 8,
+                                                       requires_grad=True)}
+        actions = torch.randn(2, 2, 5, requires_grad=True)
+        ego = torch.randn(2, 11)
+        targets = {
+            "trajectory": torch.randn(2, 2, 3),
+            "current_depth": torch.rand(2, 1, 4, 6) + 1,
+            "current_bev": torch.randint(0, 3, (2, 4, 6)),
+            "future_depth": torch.rand(2, 2, 1, 4, 6) + 1,
+            "future_bev": torch.randint(0, 3, (2, 2, 4, 6)),
+            "candidate_subscores": torch.ones(2, 4, 7),
+        }
+        with torch.no_grad():
+            baseline = model.forward_world(observations, actions)
+        before = {key: value.clone() for key, value in model.state_dict().items()}
+        model.set_world_model_frozen(True)
+        # Frozen mode must override even the explicitly connected memory path.
+        model.config.detach_memory_for_trajectory = False
+        model.train()
+        frozen_baseline = model.forward_joint(
+            observations, ego, future_actions=actions,
+            target_trajectory=targets["trajectory"],
+        )
+        # Switching execution modes may select a numerically equivalent MHA
+        # kernel. Once frozen, optimizer steps must preserve outputs exactly.
+        for key in ("depth", "bev", "registers", "memories"):
+            torch.testing.assert_close(frozen_baseline["world_supervision"][key], baseline[key])
+        optimizer = torch.optim.AdamW(
+            [parameter for parameter in model.parameters() if parameter.requires_grad],
+            lr=0.01,
+        )
+        for _ in range(3):
+            model.train()
+            self.assertTrue(all(not getattr(model, name).training
+                                for name in model.WORLD_MODULE_NAMES))
+            optimizer.zero_grad(set_to_none=True)
+            output = model.forward_joint(
+                observations, ego, future_actions=actions,
+                target_trajectory=targets["trajectory"],
+            )
+            self.assertFalse(output["world_supervision"]["depth"].requires_grad)
+            self.assertFalse(output["world_supervision"]["registers"].requires_grad)
+            losses = WAMLoss()(output, targets)
+            spatial = {"current_depth", "current_bev", "depth", "bev"}
+            torch.testing.assert_close(losses["total"], sum(
+                value for key, value in losses.items() if key not in spatial | {"total"}
+            ))
+            losses["total"].backward()
+            for name in model.PLANNING_MODULE_NAMES:
+                self.assertTrue(any(parameter.grad is not None and
+                                    parameter.grad.abs().sum() > 0
+                                    for parameter in getattr(model, name).parameters()), name)
+            self.assertIsNone(observations["current_images"].grad)
+            self.assertIsNone(actions.grad)
+            optimizer.step()
+        for name in model.WORLD_MODULE_NAMES:
+            for key, value in model.state_dict().items():
+                if key.startswith(name + "."):
+                    torch.testing.assert_close(value, before[key], rtol=0, atol=0)
+            self.assertTrue(all(parameter.grad is None
+                                for parameter in getattr(model, name).parameters()))
+        for name in ("planning_scene_adapter", "planning_memory_adapter"):
+            self.assertFalse(torch.equal(getattr(model, name).up.weight,
+                                         before[name + ".up.weight"]))
+        after = model.forward_joint(
+            observations, ego, future_actions=actions,
+            target_trajectory=targets["trajectory"],
+        )
+        for key in ("depth", "bev", "registers", "memories"):
+            torch.testing.assert_close(after["world_supervision"][key],
+                                       frozen_baseline["world_supervision"][key],
+                                       rtol=0, atol=0)
+        for key in ("depth", "bev"):
+            torch.testing.assert_close(after["current_reconstruction"][key],
+                                       frozen_baseline["current_reconstruction"][key],
+                                       rtol=0, atol=0)
+
+    def test_unfreezing_restores_original_trainability_and_spatial_gradients(self):
+        model = tiny_model()
+        # Represent the already frozen DINO parameters in the tiny encoder.
+        model.scene_encoder.projection.weight.requires_grad_(False)
+        flags = {name: parameter.requires_grad for name, parameter in model.named_parameters()}
+        model.set_world_model_frozen(True)
+        model.set_world_model_frozen(True)
+        model.eval()
+        model.train()
+        model.set_world_model_frozen(False)
+        self.assertFalse(model.world_model_frozen)
+        self.assertTrue(all(getattr(model, name).training for name in model.WORLD_MODULE_NAMES))
+        self.assertEqual(flags, {name: parameter.requires_grad
+                                 for name, parameter in model.named_parameters()})
+        output = model.forward_world(
+            {"current_images": torch.randn(1, 1, 2, 3, 8, 8)},
+            torch.randn(1, 2, 5),
+        )
+        WAMLoss()(output, {
+            "future_depth": torch.rand(1, 2, 1, 4, 6) + 1,
+            "future_bev": torch.randint(0, 3, (1, 2, 4, 6)),
+        })["total"].backward()
+        self.assertIsNotNone(model.world_predictor.action_affine.weight.grad)
+        self.assertIsNotNone(model.depth_head.output[-1].weight.grad)
+        self.assertIsNone(model.scene_encoder.projection.weight.grad)
 
     def test_stage_one_uses_depth_and_bev_without_future_register_targets(self):
         model = tiny_model()
@@ -373,9 +508,11 @@ class WAMBehaviorTest(unittest.TestCase):
         criterion = WAMLoss(silog_lambda=0.85, depth_gradient_weight=0.5)
 
         error = prediction.log()
+        epsilon = torch.finfo(error.dtype).eps
         expected_silog = (
             error.square().mean() - 0.85 * error.mean().square()
-        ).sqrt()
+            + epsilon
+        ).sqrt() - epsilon ** 0.5
         expected_gradient = (
             (error[..., :, 1:] - error[..., :, :-1]).abs().sum()
             + (error[..., 1:, :] - error[..., :-1, :]).abs().sum()

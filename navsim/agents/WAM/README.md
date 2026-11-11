@@ -7,7 +7,7 @@ existing DrivoR agent untouched.
 The scene encoder reuses DrivoR's DINOv2-LoRA ImgEncoder. The learnable
 scene_embeds are input queries; the encoder outputs are the scene registers
 predicted by the world model. Defaults: 4 cameras × 16 registers, 32 memory
-registers, width 256, 8 steps at 0.5 seconds, and 4 planning candidates.
+registers, width 256, 8 steps at 0.5 seconds, and 64 planning candidates.
 
     from navsim.agents.WAM import WAMConfig, WAMModel, WAMLoss
     model = WAMModel(WAMConfig(num_candidates=4))
@@ -19,7 +19,8 @@ Input conventions:
 - Each action: local_dx, local_dy, sin(local_dyaw), cos(local_dyaw), dt_seconds.
 - history_registers: [B,H,Ncam*registers_per_camera,D], alternative to images.
 - current_ego_status: [B,ego_dim] or [B,H,ego_dim].
-- future_actions: [B,K,5], recorded actions for stage-one world supervision.
+- future_actions: [B,K,5], recorded actions for world supervision in either
+  training stage.
 - current_depth: [B,1,Hd,Wd], valid finite positive values for the observed frame.
 - current_bev: [B,Hb,Wb], observed-frame integer BEV classes; -1 means unknown.
 - future_depth: [B,K,1,Hd,Wd], valid finite positive values.
@@ -116,6 +117,53 @@ revised trajectory. After the last revision the scorer compares each final
 trajectory with the fixed observed T scene registers and selects the
 highest-scoring candidate. Scoring does not run another world rollout.
 
+By default, `WAMAgent(stage="joint")` freezes SceneEncoder (including DINO
+LoRA, neck and scene registers), ActionEncoder, WorldPredictor,
+MemoryRegister, DepthHead and BEVHead. These modules stay in evaluation mode
+even when the parent agent is switched to training mode. Only the trajectory
+decoder, candidate scorer and two planning adapters are optimized. The scene
+adapter feeds the initial trajectory queries and scorer; the memory adapter
+feeds each trajectory-memory interaction. Both are LayerNorm/MLP residual
+adapters with a zero-initialized output projection, bottleneck width 128 and
+residual scale 0.01. Adapted tokens never feed back into the world recurrence
+or spatial heads.
+
+The world encoding, each world step and spatial decoding run without
+autograd when frozen. Adapter/query/refinement computations remain tracked.
+Current/future depth and BEV losses are still logged under their existing
+names, but are excluded from the optimized total. Their diagnostic metrics
+and the recorded-action `world_supervision` outputs remain available.
+
+Control this boundary before creating the optimizer:
+
+```python
+# WAMAgent applies the flag only in the joint stage.
+config = WAMConfig(freeze_world_model_in_joint=True)
+# Direct model-only callers explicitly select the boundary:
+model = WAMModel(config)
+model.set_world_model_frozen(True)
+# To restore the original per-parameter trainability:
+model.set_world_model_frozen(False)
+```
+
+For the training launcher, use `FREEZE_WORLD_MODEL=true` (default) or
+`FREEZE_WORLD_MODEL=false`. The equivalent Hydra setting is
+`agent.config.freeze_world_model_in_joint=true|false`. With the flag false,
+spatial losses again contribute to the joint objective; the existing
+`detach_memory_for_trajectory` setting controls the memory gradient path.
+Stage `world` remains trainable and excludes unused planning parameters from
+its optimizer. Toggling a model's freeze state after creating an optimizer
+requires rebuilding the optimizer and scheduler.
+
+Legacy model-weight checkpoints without adapters are supported: the new
+adapters initialize to identity, while all world weights are checked strictly.
+Use `world_checkpoint_path` for a fresh joint run; a full Lightning resume
+from a checkpoint predating adapters has incompatible model/optimizer state.
+With the world frozen, fixed observations and recorded actions preserve the
+spatial predictions through planning updates. Candidate actions can still
+change, so their imagined worlds need not match the recorded future.
+
+    model.set_world_model_frozen(True)
     joint = model.forward_joint(
         observations, current_ego_status,
         future_actions=actual_actions,
@@ -141,14 +189,21 @@ Joint outputs:
 - trajectory: [B,K,3], selected candidate.
 - planning_rounds[r].trajectory_intermediates: [B,N,K,K,3].
 - world_supervision: one recorded-action branch, only when future_actions
-  is provided.
+  is provided. In joint training this branch supplies future depth/BEV
+  supervision and is independent of the candidate planning rollouts.
 
-The initial trajectory and every world-step revision receive their own
 The initial trajectory and every world-step revision form WAM's proposal
 list. Its trajectory objective follows DrivoR: each proposal set receives
 best-of-N full-state L1 imitation and full-trajectory inter-proposal
 diversity, accumulated in order with `prev_weight` and `inter_weight`.
 The final candidate is the last revision and is therefore not counted twice.
+The default planning weights in `WAMConfig` match DrivoR's effective
+configuration:
+`trajectory_weight=1`, `inter_weight=0`, and `prev_weight=0`, so only the
+final proposal set contributes trajectory imitation and diversity is disabled.
+When all six candidate criterion labels are available, their BCE terms are
+summed with equal weight (`score_component_weight=6`); WAM's depth/BEV terms
+remain separate world-model supervision terms.
 Observed multi-frame history is compressed during memory initialization, so
 future memory updates always receive the current T register as `previous`.
 
@@ -160,9 +215,10 @@ noc=1, dac=1, ddc=0, ttc=5, ep=5, comfort=2. The composite matches DrivoR's
 weighted log-score formula. The scorer reads the final candidate plan
 through a trajectory embedding and cross-attends directly to the fixed
 observed T scene registers. The final candidate trajectory is detached
-for scoring. Score loss trains the scorer and, with image inputs, the
-scene encoder. It does not update the world predictor, memory register,
-trajectory queries or trajectory heads. Trajectory losses still train the planning rollout.
+for scoring. Score loss trains the scorer and planning scene adapter. With
+image inputs and an unfrozen world model it also trains the scene encoder.
+It does not update the world predictor, memory register, trajectory queries
+or trajectory heads. Trajectory losses still train the planning rollout.
 
 Candidate score supervision accepts candidate_subscores as a named dict
 of all six [B,N] criterion tensors or a DrivoR-format [B,N,7] tensor.
@@ -180,11 +236,11 @@ a provisional rank target. That fallback trains imitation ranking rather
 than collision or safety ranking. Endpoint diversity discourages identical
 candidates.
 
-Only world_supervision receives future depth and BEV losses. In stage two, at
-every rollout step it uses the action from the candidate whose complete action
-trajectory is closest to the recorded trajectory at that step; it does not use
-recorded actions directly. Candidate refinement rollouts use predicted actions
-and trajectory losses.
+Only world_supervision receives future depth and BEV losses. Normal joint
+training uses the recorded actions for this branch. Candidate refinement
+rollouts use predicted actions and trajectory losses. A closest-candidate
+fallback exists only for model-only callers that provide a target trajectory
+without recorded actions.
 Score losses read the observed scene registers directly.
 Neither branch reads future images or receives a register matching loss.
 Selection by argmax is only used for the returned best trajectory;
@@ -219,10 +275,42 @@ The Hydra agent config is `agent=wam`. For stage one use `agent.stage=world`;
 for stage two set `agent.stage=joint` and
 `agent.world_checkpoint_path=/path/to/world/last.ckpt`. The same target
 builder supplies depth and BEV losses in both stages. In stage two the target
-trajectory is passed only in the training/validation forward to choose the
-closest candidate action at each rollout step; ordinary inference has no
-access to it. `future_actions` remains the stage-one world-training target.
+trajectory is passed only in the training/validation forward for trajectory
+imitation, while `future_actions` drives the recorded-action world rollout
+used for future depth and BEV supervision. Ordinary inference has no access
+to either target.
 Ordinary `agent.forward(features)` uses observed images and ego status only.
+
+For online standard PDMS scoring, set `agent.stage=joint`,
+`agent.gpu_pdm_enabled=true`, and
+`agent.gpu_pdm_context_root=/path/to/prepared_train_metric_cache_npz`.  Build
+that directory once with:
+
+```bash
+python gpu-plan-scorer/tools/extract_navsim_cache.py \
+  /path/to/exp/train_metric_cache \
+  /path/to/prepared_train_metric_cache_npz \
+  --workers 16
+```
+
+The exported NPZ stores the scorer-specific polygon subsets, simplified lane
+geometry, bounding boxes, and edge tables.  Online scoring only loads those
+arrays and transfers them to the GPU; it does not reconstruct polygons or
+create Shapely/STRtree objects per batch.  A raw `train_metric_cache` remains
+accepted as a migration fallback, but the prepared NPZ export is required for
+the fast training path.  WAM's local
+8-step candidates are converted to global 0.1-second 41-frame poses, scored
+in one GPU batch with the standard CPU formula (the raw metric cache keeps 51
+track frames for the 0.9-second TTC lookahead), and the highest-PDMS candidate
+is returned when `gpu_pdm_use_for_selection=true`.  The resulting
+`pdm_subscores` are also used as online candidate-score labels, so they are
+computed for the exact refined candidates of the current forward pass.
+Training logs additionally expose `train/diag_pdm_top1_true_pdm_rank`: the
+1-based rank of the learned candidate scorer's top1 candidate when the same
+candidates are sorted by true online PDMS (batch mean, where 1 is best).
+The parity contract is perfect-tracking: CPU and GPU consume the same
+41-frame pose states; it does not claim bitwise equivalence to a separate
+`PDMSimulator` LQR/bicycle rollout.
 
 Use a separate WAM cache directory and populate it with the NAVSIM dataset
 caching script before setting `use_cache_without_dataset=true`. Each cached

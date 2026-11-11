@@ -23,6 +23,10 @@ force_cache_computation: false
 experiment_name: wam
 seed: 2
 validation_run: false
+# Fixed samples are saved after each completed validation epoch.
+validation_visualization:
+  enabled: true
+  num_scenes: 5
 # Use an event logger explicitly so WAM runs always emit TensorBoard files.
 lightning_logger:
   _target_: pytorch_lightning.loggers.TensorBoardLogger
@@ -44,13 +48,14 @@ trainer:
     limit_train_batches: 1.0
     limit_val_batches: 1.0
     accelerator: gpu
-    strategy: ddp_find_unused_parameters_true
+    # strategy: ddp_find_unused_parameters_true、
+    strategy: ddp
     precision: 16-mixed
     num_nodes: 1
     num_sanity_val_steps: 0
     fast_dev_run: false
     accumulate_grad_batches: 4
-    gradient_clip_val: 0.0
+    gradient_clip_val: 1.0
     gradient_clip_algorithm: norm
     default_root_dir: ${output_dir}
 
