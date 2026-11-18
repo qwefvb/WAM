@@ -85,7 +85,7 @@ class WAMBehaviorTest(unittest.TestCase):
             output["candidate_trajectories"][row, output["selected_index"]],
         )
 
-    def test_trajectory_loss_is_isolated_from_world_model(self):
+    def test_trajectory_loss_reaches_scene_encoder_but_not_world_dynamics(self):
         model = tiny_model()
         observations = {"current_images": torch.randn(2, 1, 2, 3, 8, 8)}
         output = model(observations, torch.randn(2, 11))
@@ -98,9 +98,11 @@ class WAMBehaviorTest(unittest.TestCase):
         )
         self.assertIsNone(model.memory_register.initial.grad)
         self.assertIsNone(model.action_encoder.net[0].weight.grad)
+        self.assertGreater(model.scene_encoder.projection.weight.grad.abs().sum().item(), 0)
+        self.assertGreater(model.scene_encoder.slots.grad.abs().sum().item(), 0)
         self.assertIsNotNone(model.trajectory_decoder.refine_head.weight.grad)
 
-    def test_joint_world_and_planning_losses_have_separate_gradients(self):
+    def test_joint_losses_share_encoder_but_isolate_world_dynamics(self):
         model = tiny_model()
         output = model.forward_joint(
             {"current_images": torch.randn(2, 1, 2, 3, 8, 8)},
@@ -119,6 +121,9 @@ class WAMBehaviorTest(unittest.TestCase):
                             if key not in spatial_keys | {"total"})
         planning_loss.backward(retain_graph=True)
         for name in model.WORLD_MODULE_NAMES:
+            if name == "scene_encoder":
+                self.assertGreater(model.scene_encoder.projection.weight.grad.abs().sum().item(), 0)
+                continue
             self.assertTrue(all(parameter.grad is None
                                 for parameter in getattr(model, name).parameters()), name)
         for name in model.PLANNING_MODULE_NAMES:
@@ -451,7 +456,7 @@ class WAMBehaviorTest(unittest.TestCase):
         self.assertIsNone(model.trajectory_decoder.initial_head.weight.grad)
         self.assertIsNone(model.trajectory_decoder.refine_head.weight.grad)
         self.assertIsNone(model.trajectory_decoder.candidate_queries.grad)
-        self.assertIsNone(model.scene_encoder.projection.weight.grad)
+        self.assertGreater(model.scene_encoder.projection.weight.grad.abs().sum().item(), 0)
         self.assertIsNotNone(model.planning_scene_adapter.up.weight.grad)
         self.assertIsNotNone(
             model.candidate_scorer.pred_score["ego_progress"][-1].weight.grad

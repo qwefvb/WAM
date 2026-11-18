@@ -306,7 +306,7 @@ class WAMModel(nn.Module):
         so future depth/BEV labels remain aligned with the recorded scene.
         """
         scene, initial_memory, depth_features = self._encode_history(observations)
-        planning_scene = self.planning_scene_adapter(scene.detach())
+        planning_scene = self.planning_scene_adapter(scene)
         if ego_status.ndim == 3:
             ego_status = ego_status[:, -1]
         initial_candidates, initial_queries = self.trajectory_decoder.initialize(
@@ -349,7 +349,7 @@ class WAMModel(nn.Module):
 
         # Score each detached proposal against the observed scene.
         scoring_trajectory = trajectory.detach()
-        scoring_scene = self.planning_scene_adapter(scene.detach())
+        scoring_scene = self.planning_scene_adapter(scene)
         scores, score_logits = self.candidate_scorer(scoring_trajectory, scoring_scene)
         selected_index = scores.argmax(dim=1)
         row = torch.arange(batch, device=scores.device)
