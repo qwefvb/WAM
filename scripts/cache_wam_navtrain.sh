@@ -3,11 +3,17 @@
 # Override DATA_ROOT, DEPTH_ROOT, CACHE_ROOT, or WAM_CACHE_WORKERS when needed.
 set -euo pipefail
 
-REPO_ROOT="/mnt/hdd/liyucheng/DrivoR"
-DATA_ROOT="${OPENSCENE_DATA_ROOT:-/mnt/hdd/liyucheng/DrivoR/dataset}"
-DEPTH_ROOT="${WAM_DEPTH_ROOT:-/mnt/hdd/liyucheng/DrivoR/dataset/depth_labels_da3}"
-CACHE_ROOT="${WAM_CACHE_ROOT:-/mnt/ssd/home/liyucheng/wam/wam_cache_navtrain}"
-LOG_ROOT="${WAM_CACHE_LOG_ROOT:-/mnt/ssd/home/liyucheng/wam/wam_cache_logs}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -n "${WAM_DATA_ROOT:-}" ]]; then
+  DATA_ROOT="$WAM_DATA_ROOT"
+elif [[ -d "${OPENSCENE_DATA_ROOT:-${REPO_ROOT}/dataset}/navsim_logs/trainval" && -d "${OPENSCENE_DATA_ROOT:-${REPO_ROOT}/dataset}/sensor_blobs/trainval" ]]; then
+  DATA_ROOT="${OPENSCENE_DATA_ROOT:-${REPO_ROOT}/dataset}"
+else
+  DATA_ROOT="/mnt/sda1/datasets/navsim"
+fi
+DEPTH_ROOT="${WAM_DEPTH_ROOT:-${DATA_ROOT}/depth_labels_da3}"
+CACHE_ROOT="${WAM_CACHE_ROOT:-/mnt/ssd/nuscenes/liyucheng/wam/wam_cache_navtrain}"
+LOG_ROOT="${WAM_CACHE_LOG_ROOT:-/mnt/ssd/nuscenes/liyucheng/wam/wam_cache_logs}"
 WORKERS="${WAM_CACHE_WORKERS:-8}"
 
 for path in \
@@ -23,7 +29,8 @@ done
 
 cd "${REPO_ROOT}"
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
-export NAVSIM_EXP_ROOT="/mnt/ssd/home/liyucheng"
+export NAVSIM_DEVKIT_ROOT="${REPO_ROOT}"
+export NAVSIM_EXP_ROOT="${WAM_EXP_ROOT:-${REPO_ROOT}/exp}"
 export OPENSCENE_DATA_ROOT="${DATA_ROOT}"
 
 mkdir -p "${CACHE_ROOT}" "${LOG_ROOT}"

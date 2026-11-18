@@ -65,12 +65,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--num-logs", type=int, default=1)
     parser.add_argument("--num-batches", type=int, default=1)
-    parser.add_argument("--cache-path", default="/mnt/ssd/home/liyucheng/wam/wam_cache_navtrain")
-    parser.add_argument("--metric-cache-path", default="/mnt/hdd/liyucheng/DrivoR/exp/train_metric_cache")
-    parser.add_argument("--depth-root", default="/mnt/hdd/liyucheng/DrivoR/dataset/depth_labels_da3")
+    project_root = Path(__file__).resolve().parents[1]
+    parser.add_argument("--cache-path", default=str(project_root / "exp/wam_cache_navtrain"))
+    parser.add_argument("--metric-cache-path", default=str(project_root / "exp/train_metric_cache"))
+    parser.add_argument("--depth-root", default=str(project_root / "dataset/depth_labels_da3"))
     parser.add_argument(
         "--checkpoint",
-        default="/mnt/hdd/liyucheng/DrivoR/exp/wam/wam_stage1_world/lightning_logs/version_0/checkpoints/last.ckpt",
+        default=str(project_root / "exp/wam/wam_stage1_world/lightning_logs/version_0/checkpoints/last.ckpt"),
     )
     return parser.parse_args()
 

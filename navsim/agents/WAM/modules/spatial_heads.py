@@ -200,7 +200,19 @@ class DepthHead(nn.Module):
         if features.shape[-2:] != self.output_hw:
             features = F.interpolate(features, size=self.output_hw,
                                      mode="bilinear", align_corners=False)
-        return F.softplus(self.output(features)) + 1e-3
+        features = self.output[1](self.output[0](features))
+        # Keep the expensive FPN in mixed precision, but do the final
+        # single-channel readout and positive-depth transform in FP32.
+        # Casting AFTER the convolution would not recover FP16 overflow.
+        with torch.autocast(device_type=features.device.type, enabled=False):
+            readout = self.output[-1]
+            logits = F.conv2d(
+                features.float(), readout.weight.float(),
+                None if readout.bias is None else readout.bias.float(),
+                stride=readout.stride, padding=readout.padding,
+                dilation=readout.dilation, groups=readout.groups,
+            )
+            return F.softplus(logits) + 1e-3
 
 
 class BEVHead(nn.Module):

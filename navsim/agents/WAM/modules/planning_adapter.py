@@ -1,4 +1,4 @@
-"""Planning-only residual adapters for pretrained scene and memory tokens."""
+"""Planning-only residual adapter for pretrained scene tokens."""
 
 import torch
 from torch import nn

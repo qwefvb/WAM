@@ -39,12 +39,34 @@ class WAMBehaviorTest(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(2)
 
-    def test_planning_gradient_reaches_world_model(self):
+    def test_planning_memory_reads_each_predicted_scene_and_is_recurrent(self):
         model = tiny_model()
-        # Keep the legacy connected path covered as an explicit opt-in.
-        model.config.detach_memory_for_trajectory = False
+        predicted_scenes = []
+        memory_updates = []
+        decoder_memories = []
+        predictor_hook = model.world_predictor.register_forward_hook(
+            lambda module, inputs, output: predicted_scenes.append(output)
+        )
+        memory_hook = model.trajectory_memory.register_forward_hook(
+            lambda module, inputs, output: memory_updates.append((inputs, output))
+        )
+        decoder_hook = model.trajectory_decoder.memory_attn.register_forward_pre_hook(
+            lambda module, inputs: decoder_memories.append(inputs[1])
+        )
         observations = {"current_images": torch.randn(2, 1, 2, 3, 8, 8)}
-        output = model(observations, torch.randn(2, 11))
+        try:
+            output = model(observations, torch.randn(2, 11))
+        finally:
+            predictor_hook.remove()
+            memory_hook.remove()
+            decoder_hook.remove()
+        self.assertEqual(len(memory_updates), model.config.num_steps)
+        for step, ((_, scene), updated_memory) in enumerate(memory_updates):
+            predicted_scene = predicted_scenes[step]
+            torch.testing.assert_close(scene, predicted_scene, rtol=0, atol=0)
+            self.assertFalse(scene.requires_grad)
+            self.assertIs(decoder_memories[step], updated_memory)
+        self.assertIs(memory_updates[1][0][0], memory_updates[0][1])
         self.assertEqual(tuple(output["trajectory"].shape), (2, 2, 3))
         self.assertEqual(
             tuple(output["planning_rounds"][0]["trajectory_intermediates"].shape),
@@ -54,17 +76,16 @@ class WAMBehaviorTest(unittest.TestCase):
             output, {"trajectory": torch.randn(2, 2, 3)}
         )["total"]
         loss.backward()
-        predictor_grad = model.world_predictor.blocks[0].cross_attn.in_proj_weight.grad
-        self.assertIsNotNone(predictor_grad)
-        self.assertGreater(predictor_grad.abs().sum().item(), 0)
-        self.assertGreater(model.action_encoder.net[0].weight.grad.abs().sum().item(), 0)
+        self.assertGreater(model.trajectory_memory.initial.grad.abs().sum().item(), 0)
+        self.assertGreater(model.trajectory_memory.read_scene.in_proj_weight.grad.abs().sum().item(), 0)
+        self.assertGreater(model.trajectory_decoder.memory_attn.in_proj_weight.grad.abs().sum().item(), 0)
         row = torch.arange(2)
         torch.testing.assert_close(
             output["trajectory"],
             output["candidate_trajectories"][row, output["selected_index"]],
         )
 
-    def test_planning_memory_is_detached_by_default(self):
+    def test_trajectory_loss_is_isolated_from_world_model(self):
         model = tiny_model()
         observations = {"current_images": torch.randn(2, 1, 2, 3, 8, 8)}
         output = model(observations, torch.randn(2, 11))
@@ -78,6 +99,63 @@ class WAMBehaviorTest(unittest.TestCase):
         self.assertIsNone(model.memory_register.initial.grad)
         self.assertIsNone(model.action_encoder.net[0].weight.grad)
         self.assertIsNotNone(model.trajectory_decoder.refine_head.weight.grad)
+
+    def test_joint_world_and_planning_losses_have_separate_gradients(self):
+        model = tiny_model()
+        output = model.forward_joint(
+            {"current_images": torch.randn(2, 1, 2, 3, 8, 8)},
+            torch.randn(2, 11), future_actions=torch.randn(2, 2, 5),
+        )
+        losses = WAMLoss()(output, {
+            "trajectory": torch.randn(2, 2, 3),
+            "candidate_subscores": torch.ones(2, 4, 7),
+            "current_depth": torch.rand(2, 1, 4, 6) + 1,
+            "current_bev": torch.randint(0, 3, (2, 4, 6)),
+            "future_depth": torch.rand(2, 2, 1, 4, 6) + 1,
+            "future_bev": torch.randint(0, 3, (2, 2, 4, 6)),
+        })
+        spatial_keys = {"current_depth", "current_bev", "depth", "bev"}
+        planning_loss = sum(value for key, value in losses.items()
+                            if key not in spatial_keys | {"total"})
+        planning_loss.backward(retain_graph=True)
+        for name in model.WORLD_MODULE_NAMES:
+            self.assertTrue(all(parameter.grad is None
+                                for parameter in getattr(model, name).parameters()), name)
+        for name in model.PLANNING_MODULE_NAMES:
+            self.assertTrue(any(parameter.grad is not None and parameter.grad.abs().sum() > 0
+                                for parameter in getattr(model, name).parameters()), name)
+        self.assertFalse(output["planning_rounds"][0]["memories"].requires_grad)
+        self.assertTrue(output["world_supervision"]["memories"].requires_grad)
+        model.zero_grad(set_to_none=True)
+        # Future-only supervision must still reach every world module,
+        # including the encoder and recurrent memory.
+        (losses["depth"] + losses["bev"]).backward()
+        for name in model.WORLD_MODULE_NAMES:
+            self.assertTrue(any(parameter.grad is not None and parameter.grad.abs().sum() > 0
+                                for parameter in getattr(model, name).parameters()), name)
+        for name in model.PLANNING_MODULE_NAMES:
+            self.assertTrue(all(parameter.grad is None
+                                for parameter in getattr(model, name).parameters()), name)
+
+    def test_mixed_precision_planning_does_not_detach_world_weights(self):
+        model = tiny_model()
+        targets = {
+            "trajectory": torch.randn(2, 2, 3),
+            "future_depth": torch.rand(2, 2, 1, 4, 6) + 1,
+            "future_bev": torch.randint(0, 3, (2, 2, 4, 6)),
+        }
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            output = model.forward_joint(
+                {"current_images": torch.randn(2, 1, 2, 3, 8, 8)},
+                torch.randn(2, 11), future_actions=torch.randn(2, 2, 5),
+                target_trajectory=targets["trajectory"],
+            )
+            losses = WAMLoss()(output, targets)
+        (losses["depth"] + losses["bev"]).backward()
+        for name in ("action_encoder", "world_predictor", "memory_register"):
+            missing = [key for key, parameter in getattr(model, name).named_parameters()
+                       if parameter.requires_grad and parameter.grad is None]
+            self.assertEqual(missing, [], f"{name}: {missing}")
 
     def test_frozen_world_survives_planning_updates_with_identical_spatial_outputs(self):
         class StatefulEncoder(TinyEncoder):
@@ -108,8 +186,6 @@ class WAMBehaviorTest(unittest.TestCase):
             baseline = model.forward_world(observations, actions)
         before = {key: value.clone() for key, value in model.state_dict().items()}
         model.set_world_model_frozen(True)
-        # Frozen mode must override even the explicitly connected memory path.
-        model.config.detach_memory_for_trajectory = False
         model.train()
         frozen_baseline = model.forward_joint(
             observations, ego, future_actions=actions,
@@ -153,9 +229,8 @@ class WAMBehaviorTest(unittest.TestCase):
                     torch.testing.assert_close(value, before[key], rtol=0, atol=0)
             self.assertTrue(all(parameter.grad is None
                                 for parameter in getattr(model, name).parameters()))
-        for name in ("planning_scene_adapter", "planning_memory_adapter"):
-            self.assertFalse(torch.equal(getattr(model, name).up.weight,
-                                         before[name + ".up.weight"]))
+        for key in ("planning_scene_adapter.up.weight", "trajectory_memory.initial"):
+            self.assertFalse(torch.equal(model.state_dict()[key], before[key]))
         after = model.forward_joint(
             observations, ego, future_actions=actions,
             target_trajectory=targets["trajectory"],
@@ -268,6 +343,31 @@ class WAMBehaviorTest(unittest.TestCase):
         raw_depth = criterion.depth(prediction, target)
         torch.testing.assert_close(losses["current_depth"], 2 * raw_depth)
         torch.testing.assert_close(losses["depth"], raw_depth)
+
+    def test_future_depth_weights_apply_to_the_full_loss_of_each_step(self):
+        frame = torch.tensor([[[[1.0, 2.0], [4.0, 8.0]]]])
+        prediction = frame[:, None].repeat(2, 8, 1, 1, 1).requires_grad_()
+        target = torch.ones_like(prediction)
+        valid_frames = torch.ones(2, 8, dtype=torch.bool)
+        valid_frames[0, 4:] = False
+        weights = torch.tensor([1., 1., 1., 1., 0.5, 0.2, 0.2, 0.1])
+        criterion = WAMLoss(depth_weight=0.5)
+        world = {"registers": torch.empty(1), "memories": torch.empty(1),
+                 "depth": prediction}
+        targets = {"future_depth": target, "frame_valid_mask": valid_frames}
+        loss = criterion(world, targets)["depth"]
+        frame_loss = criterion.depth(frame, torch.ones_like(frame))
+        torch.testing.assert_close(loss, 0.5 * weights.mean() * frame_loss)
+        joint = {"trajectory": torch.empty(1), "world_supervision": world}
+        torch.testing.assert_close(criterion(joint, targets)["depth"], loss)
+
+        loss.backward()
+        expected_ratio = weights * valid_frames.sum(0)[0] / valid_frames.sum(0)
+        torch.testing.assert_close(
+            prediction.grad[1], prediction.grad[1, :1] * expected_ratio[:, None, None, None]
+        )
+        self.assertEqual(prediction.grad[0, 4:].count_nonzero().item(), 0)
+
     def test_joint_world_supervision_has_no_register_loss(self):
         model = tiny_model()
         observations = {"current_images": torch.randn(2, 1, 2, 3, 8, 8)}
@@ -351,7 +451,8 @@ class WAMBehaviorTest(unittest.TestCase):
         self.assertIsNone(model.trajectory_decoder.initial_head.weight.grad)
         self.assertIsNone(model.trajectory_decoder.refine_head.weight.grad)
         self.assertIsNone(model.trajectory_decoder.candidate_queries.grad)
-        self.assertGreater(model.scene_encoder.projection.weight.grad.abs().sum().item(), 0)
+        self.assertIsNone(model.scene_encoder.projection.weight.grad)
+        self.assertIsNotNone(model.planning_scene_adapter.up.weight.grad)
         self.assertIsNotNone(
             model.candidate_scorer.pred_score["ego_progress"][-1].weight.grad
         )

@@ -17,7 +17,6 @@ Environment overrides:
   BATCH_SIZE             Per-GPU inference batch size (default: 2)
   NUM_WORKERS            DataLoader workers per process (default: 4)
   PRECISION              Lightning precision (default: 16-mixed)
-  DEPTH_ROOT             WAM depth-label root (default: dataset/depth_labels_da3)
   EXP_ROOT               Evaluation/experiment root (default: this project's exp)
   EXPERIMENT              Output experiment name (default: wam_navtest)
 
@@ -61,7 +60,6 @@ NUM_GPUS="${NUM_GPUS:-$GPU_COUNT}"
 BATCH_SIZE="${BATCH_SIZE:-2}"
 NUM_WORKERS="${NUM_WORKERS:-4}"
 PRECISION="${PRECISION:-16-mixed}"
-DEPTH_ROOT="${DEPTH_ROOT:-$PROJECT_ROOT/dataset/depth_labels_da3}"
 EXPERIMENT="${EXPERIMENT:-wam_navtest}"
 CHECKPOINT="${CHECKPOINT:-$NAVSIM_EXP_ROOT/wam/wam_stage2_joint/lightning_logs/version_3/checkpoints/last.ckpt}"
 
@@ -76,10 +74,6 @@ if [[ ! -d "$OPENSCENE_DATA_ROOT/navsim_logs/test" ]]; then
 fi
 if [[ ! -d "$OPENSCENE_DATA_ROOT/sensor_blobs/test" ]]; then
     echo "Missing navtest sensor data: $OPENSCENE_DATA_ROOT/sensor_blobs/test" >&2
-    exit 1
-fi
-if [[ ! -d "$DEPTH_ROOT/navtest" ]]; then
-    echo "Missing WAM navtest depth labels: $DEPTH_ROOT/navtest" >&2
     exit 1
 fi
 if [[ ! -f "$NAVSIM_EXP_ROOT/metric_cache/metadata/metric_cache_metadata_node_0.csv" ]]; then
@@ -98,7 +92,14 @@ echo "  checkpoint: $CHECKPOINT"
 echo "  GPUs:       $CUDA_VISIBLE_DEVICES (num=$NUM_GPUS)"
 echo "  batch size: $BATCH_SIZE per GPU"
 echo "  precision:  $PRECISION"
-echo "  depth root: $DEPTH_ROOT"
+
+# Quote values for Hydra's override grammar (checkpoint filenames can contain '=').
+hydra_quote() {
+    local value="$1"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    printf '"%s"' "$value"
+}
 
 args=(
     train_test_split=navtest
@@ -106,12 +107,12 @@ args=(
     train_test_split_synthetic/scene_filter=all_scenes
     agent=wam
     agent.stage=joint
-    agent.checkpoint_path="$CHECKPOINT"
-    agent.depth_root="$DEPTH_ROOT"
-    agent.depth_split=navtest
+    "agent.checkpoint_path=$(hydra_quote "$CHECKPOINT")"
+    # Trajectory prediction does not use training targets or depth labels.
+    +agent.target_builders=[]
     agent.gpu_pdm_enabled=false
     agent.gpu_pdm_context_root=null
-    experiment_name="$EXPERIMENT"
+    "experiment_name=$(hydra_quote "$EXPERIMENT")"
     dataloader.params.batch_size="$BATCH_SIZE"
     dataloader.params.num_workers="$NUM_WORKERS"
     trainer.params.precision="$PRECISION"

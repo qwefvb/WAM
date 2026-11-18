@@ -16,6 +16,7 @@ from .modules.scene_encoder import SceneEncoder
 from .modules.scorer import CandidateScorer
 from .modules.spatial_heads import BEVHead, DepthHead
 from .modules.trajectory_decoder import TrajectoryDecoder
+from .modules.trajectory_memory import TrajectoryMemory
 from .modules.world_predictor import WorldPredictor
 
 
@@ -30,7 +31,7 @@ class WAMModel(nn.Module):
         "memory_register", "depth_head", "bev_head",
     )
     PLANNING_MODULE_NAMES = (
-        "planning_scene_adapter", "planning_memory_adapter",
+        "planning_scene_adapter", "trajectory_memory",
         "trajectory_decoder", "candidate_scorer",
     )
 
@@ -51,10 +52,7 @@ class WAMModel(nn.Module):
             self.config.hidden_dim, self.config.planning_adapter_dim,
             self.config.planning_adapter_scale,
         )
-        self.planning_memory_adapter = PlanningAdapter(
-            self.config.hidden_dim, self.config.planning_adapter_dim,
-            self.config.planning_adapter_scale,
-        )
+        self.trajectory_memory = TrajectoryMemory(self.config)
         self._world_model_frozen = False
         self._world_requires_grad: dict[str, bool] = {}
 
@@ -166,6 +164,20 @@ class WAMModel(nn.Module):
         action_trajectories, rollout_actions = [], []
         plan = reference_trajectory
         committed_poses = []
+        isolate_planning = queries is not None
+        trajectory_memory = (
+            self.trajectory_memory.initialize(scene.shape[0]) if isolate_planning else None
+        )
+        # Avoid caching no-grad casts of world weights that the recorded-action
+        # rollout also needs for backpropagation under autocast.
+        autocast_context = nullcontext()
+        if isolate_planning and scene.device.type in ("cuda", "cpu"):
+            autocast_enabled = (torch.is_autocast_enabled() if scene.is_cuda
+                                else torch.is_autocast_cpu_enabled())
+            autocast_context = torch.autocast(
+                device_type=scene.device.type, enabled=autocast_enabled,
+                cache_enabled=False,
+            )
         for step in range(steps):
             if plan is None:
                 raw_action = actions[:, step]
@@ -182,25 +194,16 @@ class WAMModel(nn.Module):
                 committed_poses.append(plan[:, step])
                 action_trajectories.append(motion_plan)
                 rollout_actions.append(raw_action)
-            # Only the world step is no-grad when frozen. Query interaction
-            # and both planning adapters below must remain differentiable.
-            with self._world_grad_context():
+            with (torch.no_grad() if isolate_planning else self._world_grad_context()), autocast_context:
                 action = self.action_encoder(raw_action)
                 successor = self.world_predictor(scene, memory, action, step)
                 memory = self.memory_register(memory, scene, successor, action)
-            if queries is not None:
-                # Keep the world-model recurrence differentiable, while
-                # preventing trajectory/refinement losses from flowing back
-                # through the memory read into WorldPredictor/MemoryRegister.
-                # The detached tensor is only the trajectory decoder's view;
-                # ``memory`` above is still used by the next rollout step.
-                planning_memory = (
-                    memory.detach()
-                    if self.config.detach_memory_for_trajectory else memory
+            if queries is not None and trajectory_memory is not None:
+                trajectory_memory = self.trajectory_memory(
+                    trajectory_memory, successor.detach()
                 )
-                planning_memory = self.planning_memory_adapter(planning_memory)
                 queries = self.trajectory_decoder.interact(
-                    queries, planning_memory, step
+                    queries, trajectory_memory, step
                 )
                 if plan is not None:
                     plan = self.trajectory_decoder.refine(queries, plan)
@@ -303,7 +306,7 @@ class WAMModel(nn.Module):
         so future depth/BEV labels remain aligned with the recorded scene.
         """
         scene, initial_memory, depth_features = self._encode_history(observations)
-        planning_scene = self.planning_scene_adapter(scene)
+        planning_scene = self.planning_scene_adapter(scene.detach())
         if ego_status.ndim == 3:
             ego_status = ego_status[:, -1]
         initial_candidates, initial_queries = self.trajectory_decoder.initialize(
@@ -344,9 +347,10 @@ class WAMModel(nn.Module):
             trajectory = rollout["refined_trajectory"]
             rounds.append(rollout)
 
-        # Score each detached proposal against the fixed observed scene.
+        # Score each detached proposal against the observed scene.
         scoring_trajectory = trajectory.detach()
-        scores, score_logits = self.candidate_scorer(scoring_trajectory, planning_scene)
+        scoring_scene = self.planning_scene_adapter(scene.detach())
+        scores, score_logits = self.candidate_scorer(scoring_trajectory, scoring_scene)
         selected_index = scores.argmax(dim=1)
         row = torch.arange(batch, device=scores.device)
         result: dict[str, Any] = {
@@ -395,7 +399,7 @@ class WAMModel(nn.Module):
                 gather_index = spatial_indices[:, None, :, None].expand(
                     -1, 1, -1, action_candidates.shape[-1]
                 )
-                spatial_actions = action_candidates.gather(1, gather_index).squeeze(1)
+                spatial_actions = action_candidates.gather(1, gather_index).squeeze(1).detach()
                 result["world_supervision"] = self._rollout(
                     scene, initial_memory, spatial_actions,
                     depth_intrinsics=depth_intrinsics,

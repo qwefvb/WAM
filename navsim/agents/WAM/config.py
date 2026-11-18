@@ -22,13 +22,11 @@ class WAMConfig:
     refinement_rounds: int = 1
     # WAMAgent applies this only in stage="joint". Direct WAMModel callers
     # can configure the same boundary with set_world_model_frozen().
-    freeze_world_model_in_joint: bool = True
+    freeze_world_model_in_joint: bool = False
+    # Joint-stage world parameters use this fraction of the planning LR.
+    world_model_lr_scale: float = 0.1
     planning_adapter_dim: int = 128
     planning_adapter_scale: float = 0.01
-    # Planning queries may read imagined memory without allowing planning
-    # losses to update the world model through that read path. The recurrent
-    # memory itself remains attached for the next world-model rollout step.
-    detach_memory_for_trajectory: bool = True
     num_candidates: int = 64
     score_ffn_dim: int = 1024
     noc: float = 1.0
@@ -73,6 +71,8 @@ class WAMConfig:
     image_grid_mask: bool = True
 
     def __post_init__(self) -> None:
+        if not 0 < self.world_model_lr_scale <= 1:
+            raise ValueError("world_model_lr_scale must be in (0, 1]")
         if min(self.num_cameras, self.registers_per_camera, self.hidden_dim,
                self.memory_registers, self.num_steps, self.num_heads,
                self.predictor_layers, self.memory_layers,

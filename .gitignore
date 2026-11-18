@@ -16,3 +16,4 @@ __pycache__/
 /outputs/
 /exp
 /gpu-plan-scorer/refs/nuplan-mini
+/lightning_logs

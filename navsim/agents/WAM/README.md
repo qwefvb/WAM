@@ -80,6 +80,23 @@ neighbouring pixels are valid. ``silog_lambda`` and ``depth_gradient_weight``
 are configurable. The depth loss is scale-invariant by default for relative
 pseudo-labels. For verified metric labels, use ``WAMLoss(relative_depth=False)``
 to disable SILog's scale-invariant term.
+Future depth uses per-step weights `(1, 1, 1, 1, 0.5, 0.2, 0.2, 0.1)`.
+Each weight multiplies the complete depth loss for that step. The resulting
+values are averaged over steps with valid supervision, then multiplied by
+`depth_weight`.
+
+Training defaults to `PRECISION=16-mixed`. Only the depth head's final
+single-channel convolution, positive-depth transform, and depth loss use FP32;
+the backbone and FPN retain mixed precision. Pixel-count conversions and dense
+loss reductions must not use FP16, whose finite range is smaller than one
+280x504 depth frame. Invalid labels are masked before logarithms. Non-finite
+optimized losses or candidate trajectories raise an error with scenario tokens
+instead of silently replacing them with zeros. These checks do not guarantee
+finite outputs from arbitrary bad inputs or already-corrupted model weights.
+Resume with `TRAIN_CKPT_PATH=/path/to/latest/last.ckpt PRECISION=16-mixed bash
+scripts/training/run_wam_training.sh`, retaining the original batch size and
+accumulation settings. Switching precision requires restarting the trainer;
+editing the launcher does not change an already-running process.
 
 Depth labels are not resized: WAM expects their native resolution to exactly
 match ``depth_output_hw`` (the default is 280x504), preserving depth geometry
@@ -109,56 +126,56 @@ reads the fixed observed T scene register, the predicted successor, and the
 action; the world predictor reads that same observed scene and updated memory
 at every step.
 The waypoint queries first read the T scene to produce the initial plan.
-After each of the 8 world steps they read updated memory and revise the
-complete trajectory. The next imagined action follows that revision while
-already imagined waypoints stay committed within the rollout.
-A later refinement round restarts from the same observed memory along the
-revised trajectory. After the last revision the scorer compares each final
+Each candidate also starts with its own copy of the learned trajectory
+memory tokens. After each world step, these tokens attend to the detached
+predicted scene tokens. The waypoint queries read the updated trajectory
+memory and revise the complete trajectory. The next imagined action follows
+that revision while already imagined waypoints stay committed within the
+rollout. Each refinement round resets both memories and uses the latest
+trajectory. After the last revision the scorer compares each final
 trajectory with the fixed observed T scene registers and selects the
 highest-scoring candidate. Scoring does not run another world rollout.
 
-By default, `WAMAgent(stage="joint")` freezes SceneEncoder (including DINO
-LoRA, neck and scene registers), ActionEncoder, WorldPredictor,
-MemoryRegister, DepthHead and BEVHead. These modules stay in evaluation mode
-even when the parent agent is switched to training mode. Only the trajectory
-decoder, candidate scorer and two planning adapters are optimized. The scene
-adapter feeds the initial trajectory queries and scorer; the memory adapter
-feeds each trajectory-memory interaction. Both are LayerNorm/MLP residual
-adapters with a zero-initialized output projection, bottleneck width 128 and
-residual scale 0.01. Adapted tokens never feed back into the world recurrence
-or spatial heads.
+By default, `WAMAgent(stage="joint")` continues training the world model
+from current reconstruction and the separate recorded-action future depth/BEV
+branch. Initial planning and scoring read detached observed scene tokens.
+Candidate world steps run without autograd. Trajectory losses train the
+memory updater across rollout steps and train the trajectory decoder.
+Recorded-action world steps remain fully differentiable through the encoder,
+action encoder, predictor, scene memory and spatial heads.
 
-The world encoding, each world step and spatial decoding run without
-autograd when frozen. Adapter/query/refinement computations remain tracked.
-Current/future depth and BEV losses are still logged under their existing
-names, but are excluded from the optimized total. Their diagnostic metrics
-and the recorded-action `world_supervision` outputs remain available.
+The optimizer has named `world` and `planning` parameter groups. In joint
+training, `world_model_lr_scale=0.1` sets the world learning rate to one tenth
+of the planning learning rate, including batch scaling, warmup and cosine
+decay. Stage `world` uses the full base learning rate and excludes planning
+parameters. The planning scene adapter is a LayerNorm/MLP residual adapter
+with a zero-initialized output projection, bottleneck width 128 and residual
+scale 0.01. The trajectory memory uses a residual cross-attention update
+and the same token count as scene memory.
 
-Control this boundary before creating the optimizer:
+The launcher defaults to `FREEZE_WORLD_MODEL=false` and `WORLD_LR_SCALE=0.1`.
+Hydra equivalents are `agent.config.freeze_world_model_in_joint=false` and
+`agent.config.world_model_lr_scale=0.1`. Start a fresh joint training run with
+`world_checkpoint_path` to load first-stage model weights. Existing optimizer
+states from a run with a different parameter-group layout cannot be resumed;
+transfer model weights instead.
+
+For a fully frozen baseline, set `FREEZE_WORLD_MODEL=true` (or
+`agent.config.freeze_world_model_in_joint=true`). World modules then remain in
+evaluation mode and run without autograd; spatial losses are logged but
+excluded from the optimized total. For direct model-only callers:
 
 ```python
-# WAMAgent applies the flag only in the joint stage.
-config = WAMConfig(freeze_world_model_in_joint=True)
-# Direct model-only callers explicitly select the boundary:
-model = WAMModel(config)
+model = WAMModel(WAMConfig())
 model.set_world_model_frozen(True)
-# To restore the original per-parameter trainability:
+# Restore original per-parameter trainability before rebuilding the optimizer:
 model.set_world_model_frozen(False)
 ```
 
-For the training launcher, use `FREEZE_WORLD_MODEL=true` (default) or
-`FREEZE_WORLD_MODEL=false`. The equivalent Hydra setting is
-`agent.config.freeze_world_model_in_joint=true|false`. With the flag false,
-spatial losses again contribute to the joint objective; the existing
-`detach_memory_for_trajectory` setting controls the memory gradient path.
-Stage `world` remains trainable and excludes unused planning parameters from
-its optimizer. Toggling a model's freeze state after creating an optimizer
-requires rebuilding the optimizer and scheduler.
-
-Legacy model-weight checkpoints without adapters are supported: the new
-adapters initialize to identity, while all world weights are checked strictly.
-Use `world_checkpoint_path` for a fresh joint run; a full Lightning resume
-from a checkpoint predating adapters has incompatible model/optimizer state.
+When transferring legacy model weights, the loader checks all world weights
+strictly, initializes the trajectory memory if absent, and skips the retired
+memory adapter. Use `world_checkpoint_path` to start joint training from an
+older checkpoint with a fresh optimizer.
 With the world frozen, fixed observations and recorded actions preserve the
 spatial predictions through planning updates. Candidate actions can still
 change, so their imagined worlds need not match the recorded future.
@@ -215,8 +232,9 @@ noc=1, dac=1, ddc=0, ttc=5, ep=5, comfort=2. The composite matches DrivoR's
 weighted log-score formula. The scorer reads the final candidate plan
 through a trajectory embedding and cross-attends directly to the fixed
 observed T scene registers. The final candidate trajectory is detached
-for scoring. Score loss trains the scorer and planning scene adapter. With
-image inputs and an unfrozen world model it also trains the scene encoder.
+for scoring. Score loss trains the scorer and planning scene adapter.
+The scene adapter reads detached scene tokens, so score loss does not train
+the scene encoder.
 It does not update the world predictor, memory register, trajectory queries
 or trajectory heads. Trajectory losses still train the planning rollout.
 

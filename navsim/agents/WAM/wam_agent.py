@@ -33,8 +33,9 @@ class WAMAgent(AbstractAgent):
 
     Stage one (``world``) learns world dynamics from recorded actions, depth
     and BEV. Stage two (``joint``) loads stage-one weights and optimizes
-    planning and scoring through adapters. The transferred world model is
-    frozen by default; recorded-action spatial losses are then logged only.
+    planning and scoring through detached scene reads. The transferred
+    world model is trained by recorded-action spatial losses.
+    Full world freezing remains an optional baseline.
     ``world_checkpoint_path`` is a model-weight transfer, whereas Lightning's
     ``train_ckpt_path`` resumes an entire training run.
     """
@@ -174,16 +175,17 @@ class WAMAgent(AbstractAgent):
         # checkpoint parameter strictly.
         current_state = model.state_dict()
         reinitialized_keys = set()
-        adapter_keys = {key for key in current_state if key.startswith(
-            ("planning_scene_adapter.", "planning_memory_adapter.")
-        )}
-        # Legacy checkpoints have neither adapter. Permit only that complete
-        # absence; a partially missing adapter remains a checkpoint error.
-        if adapter_keys.isdisjoint(model_state):
-            reinitialized_keys.update(adapter_keys)
+        # Older checkpoints can lack these modules entirely. A partial
+        # module still fails validation.
+        for prefix in ("planning_scene_adapter.", "trajectory_memory."):
+            module_keys = {key for key in current_state if key.startswith(prefix)}
+            if module_keys.isdisjoint(model_state):
+                reinitialized_keys.update(module_keys)
         shape_mismatches = []
         filtered_state = {}
         for key, value in model_state.items():
+            if key.startswith("planning_memory_adapter."):
+                continue
             if key not in current_state:
                 filtered_state[key] = value
                 continue
@@ -235,8 +237,7 @@ class WAMAgent(AbstractAgent):
         return self._feature_builders
 
     def get_target_builders(self) -> list:
-        if not self._target_builders:
-            raise ValueError("WAMAgent needs target_builders for NAVSIM datasets")
+        # Inference can explicitly disable training targets.
         return self._target_builders
 
     @staticmethod
@@ -387,6 +388,13 @@ class WAMAgent(AbstractAgent):
         if "pdm_subscores" in predictions and "candidate_subscores" not in targets:
             targets = {**targets, "candidate_subscores": predictions["pdm_subscores"].detach()}
         losses = self.loss(predictions, targets)
+        if not torch.isfinite(losses["total"]).all():
+            bad_losses = [key for key, value in losses.items()
+                          if not torch.isfinite(value).all()]
+            raise FloatingPointError(
+                f"Non-finite WAM training objective before backward: {bad_losses}; "
+                f"scenario_tokens={features.get('scenario_token')}"
+            )
         # AgentLightningModule logs every item returned here. Keep diagnostics
         # out of ``losses`` so they cannot accidentally affect the optimized
         # total, and compute them under no_grad to avoid retaining the model's
@@ -571,10 +579,20 @@ class WAMAgent(AbstractAgent):
                           "AdamW": torch.optim.AdamW}.get(args["name"])
         if optimizer_type is None:
             raise ValueError("optimizer must be Adam or AdamW")
-        optimizer = optimizer_type(
-            (parameter for parameter in model.parameters() if parameter.requires_grad),
-            lr=lr,
-        )
+        parameter_groups = []
+        for group_name, module_names in (
+            ("world", model.WORLD_MODULE_NAMES),
+            ("planning", model.PLANNING_MODULE_NAMES),
+        ):
+            parameters = [parameter for name in module_names
+                          for parameter in getattr(model, name).parameters()
+                          if parameter.requires_grad]
+            if parameters:
+                scale = (self._config.world_model_lr_scale
+                         if self.stage == "joint" and group_name == "world" else 1.0)
+                parameter_groups.append({"params": parameters, "lr": lr * scale,
+                                         "name": group_name})
+        optimizer = optimizer_type(parameter_groups, lr=lr)
         if self.scheduler_args is None:
             return [optimizer]
         scheduler_args = (OmegaConf.to_container(self.scheduler_args, resolve=True)

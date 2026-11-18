@@ -202,6 +202,13 @@ class WAMOnlinePDMScorer:
         tokens = [str(token) for token in scenario_tokens]
         if len(tokens) != local_trajectories.shape[0]:
             raise ValueError("scenario_tokens length must equal the batch size")
+        finite_samples = torch.isfinite(local_trajectories).flatten(1).all(dim=1)
+        if not finite_samples.all():
+            bad_tokens = [token for token, valid in zip(tokens, finite_samples.tolist())
+                          if not valid]
+            raise FloatingPointError(
+                f"Non-finite candidate trajectories before GPU PDMS; scenario_tokens={bad_tokens}"
+            )
         # Context arrays are intentionally scoped to this batch.  Caching them
         # on the scorer makes memory grow with every unique training scene;
         # each DDP rank would otherwise retain its own copy for the whole run.

@@ -1,7 +1,8 @@
 _target_: navsim.agents.WAM.wam_agent.WAMAgent
 config:
   # Applied only for stage=joint. Stage=world keeps spatial training enabled.
-  freeze_world_model_in_joint: true
+  freeze_world_model_in_joint: false
+  world_model_lr_scale: 0.1
   planning_adapter_dim: 128
   planning_adapter_scale: 0.01
 stage: world

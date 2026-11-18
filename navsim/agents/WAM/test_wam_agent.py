@@ -156,9 +156,9 @@ class WAMAgentTest(unittest.TestCase):
         losses = joint.compute_loss(features, target, output)
         self.assertIn("trajectory", losses)
         losses["loss"].backward()
-        # A planning-only loss must not update the transferred world model
-        # through the detached trajectory-memory read path.
+        # Planning trains its own memory and decoder after world weight transfer.
         self.assertIsNone(joint._wam_model.world_predictor.blocks[0].cross_attn.in_proj_weight.grad)
+        self.assertIsNotNone(joint._wam_model.trajectory_memory.initial.grad)
         self.assertIsNotNone(joint._wam_model.trajectory_decoder.refine_head.weight.grad)
 
     def test_joint_freeze_switch_and_optimizer_parameter_boundary(self):
@@ -171,6 +171,10 @@ class WAMAgentTest(unittest.TestCase):
             self.assertEqual(model.world_model_frozen, frozen)
             self.assertEqual(model.scene_encoder.training, not frozen)
             optimizer = agent.get_optimizers()[0]
+            groups = {group["name"]: group for group in optimizer.param_groups}
+            self.assertEqual(set(groups), {"planning"} if frozen else {"planning", "world"})
+            if not frozen:
+                self.assertAlmostEqual(groups["world"]["lr"] / groups["planning"]["lr"], 0.1)
             optimized = {id(parameter) for group in optimizer.param_groups
                          for parameter in group["params"]}
             expected = {id(parameter) for parameter in model.parameters()
@@ -206,10 +210,33 @@ class WAMAgentTest(unittest.TestCase):
                             for name in world.PLANNING_MODULE_NAMES
                             for parameter in getattr(world, name).parameters()))
 
-    def test_legacy_checkpoint_initializes_only_missing_planning_adapters(self):
+    def test_world_lr_scale_preserves_stage_one_and_scheduler_ratios(self):
+        config = replace(tiny_model().config, world_model_lr_scale=0.05)
+        world = self.make_agent_with_config(config, "world")
+        optimizer = world.get_optimizers()[0]
+        self.assertEqual(len(optimizer.param_groups), 1)
+        self.assertEqual(optimizer.param_groups[0]["name"], "world")
+        self.assertAlmostEqual(optimizer.param_groups[0]["lr"], 5e-4)
+        joint = self.make_agent_with_config(
+            config, "joint", scheduler_args={"dataset_size": 640, "num_epochs": 2},
+        )
+        optimizers, schedulers = joint.get_optimizers()
+        optimizer, scheduler = optimizers[0], schedulers[0]["scheduler"]
+        for _ in range(15):
+            groups = {group["name"]: group for group in optimizer.param_groups}
+            self.assertAlmostEqual(groups["world"]["lr"] / groups["planning"]["lr"], 0.05)
+            optimizer.step()
+            scheduler.step()
+
+    def test_world_lr_scale_validation(self):
+        for value in (0, -0.1, 1.1, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "world_model_lr_scale"):
+                replace(tiny_model().config, world_model_lr_scale=value)
+
+    def test_legacy_checkpoint_initializes_missing_planning_modules(self):
         source = self.make_agent("world")._wam_model
         legacy = {key: value for key, value in source.state_dict().items()
-                  if not key.startswith(("planning_scene_adapter.", "planning_memory_adapter."))}
+                  if not key.startswith(("planning_scene_adapter.", "trajectory_memory."))}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "legacy.ckpt"
             torch.save(legacy, path)
@@ -219,10 +246,18 @@ class WAMAgentTest(unittest.TestCase):
             tokens = torch.randn(2, 4, 16)
             torch.testing.assert_close(target.planning_scene_adapter(tokens), tokens,
                                        rtol=0, atol=0)
-            torch.testing.assert_close(target.planning_memory_adapter(tokens), tokens,
-                                       rtol=0, atol=0)
+            prior = dict(legacy)
+            for key, value in source.planning_scene_adapter.state_dict().items():
+                prior[f"planning_scene_adapter.{key}"] = value
+                prior[f"planning_memory_adapter.{key}"] = value
+            torch.save({"state_dict": {f"agent._wam_model.{key}": value
+                                       for key, value in prior.items()}}, path)
+            target = self.make_agent("joint", world_checkpoint_path=str(path))._wam_model
+            for key, value in prior.items():
+                if not key.startswith("planning_memory_adapter."):
+                    torch.testing.assert_close(target.state_dict()[key], value)
 
-            # Missing world weights and incomplete new adapter states must
+            # Missing world weights and incomplete planning states must
             # still fail instead of silently changing the pretrained model.
             broken_world = dict(legacy)
             broken_world.pop("world_predictor.action_affine.weight")
@@ -230,7 +265,7 @@ class WAMAgentTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "missing keys"):
                 self.make_agent("joint", world_checkpoint_path=str(path))
             partial = dict(source.state_dict())
-            partial.pop("planning_scene_adapter.up.weight")
+            partial.pop("trajectory_memory.initial")
             torch.save(partial, path)
             with self.assertRaisesRegex(RuntimeError, "missing keys"):
                 self.make_agent("joint", world_checkpoint_path=str(path))
