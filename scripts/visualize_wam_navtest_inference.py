@@ -4,12 +4,15 @@
 For each selected scene, this script writes nine PNG files for frames 03--11.
 The observed frame is decoded from WAM's current reconstruction; the following
 eight frames are world-model rollouts conditioned on recorded future actions.
+Joint mode also exports the model's scored planning candidates. Existing WAM
+training caches can supply features and labels when raw depth labels are absent.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
 import random
 import shutil
@@ -47,9 +50,11 @@ def _arguments() -> argparse.Namespace:
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, default="exp/wam/wam_stage1_world/lightning_logs/version_3/checkpoints/last.ckpt",
-                        help="stage-one WAM world checkpoint (.ckpt)")
+                        help="WAM checkpoint (.ckpt); select its stage with --stage")
     parser.add_argument("--split", choices=("navtrain", "navtest"), default="navtest",
                         help="labelled NAVSIM split to sample")
+    parser.add_argument("--stage", choices=("world", "joint"), default="world",
+                        help="joint also exports scored candidate trajectories")
     parser.add_argument("--navtrain-log-split", choices=("train", "val", "all"),
                         default="train",
                         help="log partition to sample when --split=navtrain (default: train)")
@@ -67,6 +72,8 @@ def _arguments() -> argparse.Namespace:
                         help="NAVSIM sensor-blob directory (defaults from --split)")
     parser.add_argument("--depth-root", type=Path,
                         default=root / "dataset/depth_labels_da3")
+    parser.add_argument("--cache-path", type=Path, default=None,
+                        help="use existing wam_feature.gz/wam_target.gz training caches")
     parser.add_argument("--maps-root", type=Path, default=root / "dataset/maps")
     parser.add_argument("--output-dir", type=Path,
                         default=None,
@@ -306,8 +313,9 @@ def _frame_values(predictions: dict[str, Any], targets: dict[str, torch.Tensor],
                 targets["current_depth_valid_mask"], current["bev"][0].argmax(dim=0),
                 targets["current_bev"])
     future = step - 1
-    return (predictions["depth"][0, future], targets["future_depth"][future],
-            targets["depth_valid_mask"][future], predictions["bev"][0, future].argmax(dim=0),
+    world = predictions.get("world_supervision", predictions)
+    return (world["depth"][0, future], targets["future_depth"][future],
+            targets["depth_valid_mask"][future], world["bev"][0, future].argmax(dim=0),
             targets["future_bev"][future])
 
 
@@ -328,12 +336,15 @@ def write_scene_video(image_paths: Iterable[Path], destination: Path,
     if fps <= 0:
         raise ValueError("video FPS must be positive")
     ffmpeg_in_environment = Path(sys.executable).with_name("ffmpeg")
-    ffmpeg = (str(ffmpeg_in_environment) if ffmpeg_in_environment.is_file()
-              else shutil.which("ffmpeg"))
+    ffmpeg = shutil.which("ffmpeg") or (
+        str(ffmpeg_in_environment) if ffmpeg_in_environment.is_file() else None)
     if ffmpeg is None:
         raise RuntimeError(
             "FFmpeg is required to encode H.264 video; install it in the active environment"
         )
+    encoders = subprocess.run([ffmpeg, "-hide_banner", "-encoders"],
+                              capture_output=True, text=True, check=True).stdout
+    encoder = "libx264" if "libx264 " in encoders else "libopenh264"
 
     frame_directory = paths[0].parent
     if any(path.parent != frame_directory or not path.name.startswith("frame_")
@@ -343,7 +354,8 @@ def write_scene_video(image_paths: Iterable[Path], destination: Path,
     completed = subprocess.run(
         [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-framerate", str(fps),
          "-pattern_type", "glob", "-i", str(frame_directory / "frame_*.png"),
-         "-frames:v", str(len(paths)), "-c:v", "libopenh264", "-pix_fmt", "yuv420p",
+         "-frames:v", str(len(paths)), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+         "-c:v", encoder, "-pix_fmt", "yuv420p",
          "-movflags", "+faststart", str(temporary)],
         capture_output=True, text=True,
     )
@@ -380,15 +392,27 @@ def main() -> None:
     allowed_logs = navtrain_log_names(args.navtrain_log_split) if args.split == "navtrain" else None
     if allowed_logs is not None:
         log(f"restricting navtrain sampling to {len(allowed_logs)} {args.navtrain_log_split} logs")
-    candidates = select_candidate_tokens(
-        args.depth_root, args.split, args.num_scenes, args.seed, allowed_logs
-    )
+    cache_paths = {}
+    if args.cache_path is not None:
+        log(f"scanning WAM caches under {args.cache_path}")
+        cache_paths = {path.name: path for log_dir in sorted(args.cache_path.iterdir())
+                       if log_dir.is_dir() and (allowed_logs is None or log_dir.name in allowed_logs)
+                       for path in sorted(log_dir.iterdir()) if path.is_dir()}
+        candidates = list(cache_paths)
+        random.Random(args.seed).shuffle(candidates)
+        log(f"sampling {len(candidates)} cached scenes (seed={args.seed})")
+        if len(candidates) < args.num_scenes:
+            raise RuntimeError("insufficient cached scenes")
+    else:
+        candidates = select_candidate_tokens(
+            args.depth_root, args.split, args.num_scenes, args.seed, allowed_logs
+        )
     log("constructing scene loader")
     sensors = SensorConfig(
         cam_f0=True, cam_l0=True, cam_l1=False, cam_l2=False,
         cam_r0=True, cam_r1=False, cam_r2=False, cam_b0=True, lidar_pc=False,
     )
-    loader = SceneLoader(
+    loader = None if cache_paths else SceneLoader(
         data_path=args.data_path,
         sensor_blobs_path=args.sensor_blobs_path,
         scene_filter=SceneFilter(num_history_frames=4, num_future_frames=8,
@@ -400,12 +424,15 @@ def main() -> None:
     feature_builder = WAMFeatureBuilder(config)
     target_builder = WAMTargetBuilder(config, args.depth_root, args.split)
     log("loading WAM checkpoint")
-    agent = WAMAgent(config=config, stage="world", checkpoint_path=str(args.checkpoint),
+    agent = WAMAgent(config=config, stage=args.stage, checkpoint_path=str(args.checkpoint),
                      feature_builders=[], target_builders=[])
     agent.initialize()
     agent.to(device).eval()
     log("WAM checkpoint loaded and model is ready")
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    (args.output_dir / "run_config.json").write_text(json.dumps(
+        {key: str(value) if isinstance(value, Path) else value
+         for key, value in vars(args).items()}, indent=2) + "\n")
 
     rows: list[dict[str, Any]] = []
     failures: list[str] = []
@@ -417,16 +444,40 @@ def main() -> None:
             try:
                 scene_started_at = time.perf_counter()
                 log(f"scene {exported_scenes + 1}/{args.num_scenes}: loading token={token}")
+                if cache_paths:
+                    from navsim.planning.training.dataset import load_feature_target_from_pickle
+                    cache_dir = cache_paths[token]
+                    loader = SceneLoader(
+                        data_path=args.data_path, sensor_blobs_path=args.sensor_blobs_path,
+                        scene_filter=SceneFilter(num_history_frames=4, num_future_frames=8,
+                                                 frame_interval=1, has_route=False,
+                                                 tokens=[token], log_names=[cache_dir.parent.name]),
+                        sensor_config=SensorConfig(cam_f0=True, cam_l0=False, cam_l1=False,
+                                                   cam_l2=False, cam_r0=False, cam_r1=False,
+                                                   cam_r2=False, cam_b0=False, lidar_pc=False),
+                    )
                 scene = loader.get_scene_from_token(token)
                 log(f"scene {exported_scenes + 1}/{args.num_scenes}: building input features")
-                features = _batch(feature_builder.compute_features(scene.get_agent_input()), device)
+                features = _batch(
+                    load_feature_target_from_pickle(cache_dir / "wam_feature.gz") if cache_paths
+                    else feature_builder.compute_features(scene.get_agent_input()), device)
                 log(f"scene {exported_scenes + 1}/{args.num_scenes}: loading depth/BEV targets")
-                targets = target_builder.compute_targets(scene)
+                targets = (load_feature_target_from_pickle(cache_dir / "wam_target.gz") if cache_paths
+                           else target_builder.compute_targets(scene))
                 log(f"scene {exported_scenes + 1}/{args.num_scenes}: running world-model rollout")
-                predictions = agent({**features, "future_actions": targets["future_actions"].unsqueeze(0).to(device)})
+                predictions = agent.forward_with_targets(features, _batch(targets, device))
                 metadata = scene.scene_metadata
                 scene_dir = args.output_dir / f"{exported_scenes:02d}_{metadata.log_name}_{token}"
                 scene_dir.mkdir(parents=True, exist_ok=True)
+                if args.stage == "joint":
+                    from navsim.agents.WAM.validation_visualization_callback import WAMValidationVisualizationCallback
+                    WAMValidationVisualizationCallback._render_trajectory_bev(
+                        scene_dir / "trajectory_bev.png",
+                        predictions["current_reconstruction"]["bev"],
+                        targets["current_bev"], predictions["candidate_trajectories"],
+                        targets["trajectory"], predictions.get("selected_index"),
+                        predictions.get("candidate_scores"),
+                    )
                 scene_rows = []
                 image_paths = []
                 for step, frame_index in enumerate(FRAME_INDICES):

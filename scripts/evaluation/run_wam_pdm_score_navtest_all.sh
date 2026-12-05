@@ -3,13 +3,13 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 EVALUATOR="$PROJECT_ROOT/scripts/evaluation/run_wam_pdm_score_navtest.sh"
-CHECKPOINT_DIR="${CHECKPOINT_DIR:-$PROJECT_ROOT/exp/wam/wam_stage2_joint/lightning_logs/version_5/checkpoints}"
-EXPERIMENT_PREFIX="${EXPERIMENT_PREFIX:-wam_stage2_joint_v5_navtest}"
+CHECKPOINT_DIR="${CHECKPOINT_DIR:-$PROJECT_ROOT/exp/wam/wam_stage2_joint/lightning_logs/version_6/checkpoints}"
+EXPERIMENT_PREFIX="${EXPERIMENT_PREFIX:-wam_stage2_joint_v6_navtest}"
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     cat <<'EOF'
-Evaluate every .ckpt in the version_5 checkpoint directory on navtest,
-sequentially in natural filename order (including last.ckpt).
+Evaluate every .ckpt in the version_6 checkpoint directory on navtest,
+sequentially from newest to oldest: last.ckpt, then epochs in descending order.
 
 Usage: scripts/evaluation/run_wam_pdm_score_navtest_all.sh [Hydra overrides ...]
 
@@ -40,7 +40,8 @@ for arg in "$@"; do
     esac
 done
 
-mapfile -d '' checkpoints < <(find "$CHECKPOINT_DIR" -maxdepth 1 -type f -name '*.ckpt' -print0 | sort -zV)
+# Reverse natural filename order puts last.ckpt first, then descending epochs.
+mapfile -d '' checkpoints < <(find "$CHECKPOINT_DIR" -maxdepth 1 -type f -name '*.ckpt' -print0 | sort -zrV)
 if (( ${#checkpoints[@]} == 0 )); then
     echo "No .ckpt files found in: $CHECKPOINT_DIR" >&2
     exit 1

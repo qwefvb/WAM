@@ -97,6 +97,13 @@ class WAMNavtestVisualizationTest(unittest.TestCase):
         self.assertEqual(future[1][0, 0, 0].item(), 40.0)
         self.assertTrue(torch.equal(current[3], targets["current_bev"]))
         self.assertTrue(torch.equal(future[3], targets["future_bev"][0]))
+        joint_predictions = {
+            "current_reconstruction": predictions["current_reconstruction"],
+            "world_supervision": {"depth": predictions["depth"], "bev": predictions["bev"]},
+        }
+        joint_future = viz._frame_values(joint_predictions, targets, 1)
+        for actual, expected in zip(joint_future, future):
+            torch.testing.assert_close(actual, expected)
 
 
 if __name__ == "__main__":
