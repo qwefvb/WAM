@@ -198,10 +198,20 @@ change, so their imagined worlds need not match the recorded future.
         "candidate_quality": quality,           # [B,N]
     })
 
+Joint scoring is controlled by `agent.config.pdms_score` (default `true`).
+Set it to `false` for imitation scoring: the final trajectory decoder queries
+feed separate offset and scalar score heads. The closest final candidate to
+`targets["trajectory"]` supplies the score classification label. Score gradients
+reach the shared decoder queries; the discrete label is detached. This mode does
+not initialize the online PDMS scorer or use PDMS labels. With the training
+script, use `PDMS_SCORE=false scripts/training/run_wam_training.sh`.
+Full training resumes must use the same score mode; model-weight transfer across
+modes reinitializes the scoring head.
+
 Joint outputs:
 - candidate_trajectories: [B,N,K,3], all refined plans.
-- candidate_score_logits: six DrivoR-style criterion logits, each [B,N].
-- candidate_scores: [B,N], weighted composite log score, larger is better.
+- candidate_score_logits: six criterion logits in PDMS mode; empty in imitation mode.
+- candidate_scores: [B,N], composite PDMS log score or imitation ranking logit, larger is better.
 - selected_index: [B], argmax of scores.
 - trajectory: [B,K,3], selected candidate.
 - planning_rounds[r].trajectory_intermediates: [B,N,K,K,3].
@@ -224,7 +234,7 @@ remain separate world-model supervision terms.
 Observed multi-frame history is compressed during memory initialization, so
 future memory updates always receive the current T register as `previous`.
 
-As in DrivoR, the scorer
+In PDMS mode, as in DrivoR, the scorer
 predicts six criteria independently: no-at-fault collision, drivable-area
 compliance, TTC within bound, ego progress, driving-direction compliance,
 and comfort. It combines sigmoid probabilities using config weights

@@ -27,6 +27,7 @@ class WAMConfig:
     world_model_lr_scale: float = 0.1
     planning_adapter_dim: int = 128
     planning_adapter_scale: float = 0.01
+    pdms_score: bool = True
     num_candidates: int = 64
     score_ffn_dim: int = 1024
     noc: float = 1.0

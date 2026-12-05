@@ -90,6 +90,7 @@ class WAMAgent(AbstractAgent):
             for name in self._wam_model.PLANNING_MODULE_NAMES:
                 getattr(self._wam_model, name).requires_grad_(stage == "joint")
         self.loss = loss if loss is not None else WAMLoss(
+            pdms_score=config.pdms_score,
             depth_weight=config.depth_weight,
             bev_weight=config.bev_weight,
             trajectory_weight=config.trajectory_weight,
@@ -115,7 +116,7 @@ class WAMAgent(AbstractAgent):
         self._checkpoint_path = checkpoint_path
         self._gpu_pdm_scorer = None
         self._gpu_pdm_use_for_selection = gpu_pdm_use_for_selection
-        if gpu_pdm_enabled or gpu_pdm_context_root is not None:
+        if config.pdms_score and (gpu_pdm_enabled or gpu_pdm_context_root is not None):
             if stage != "joint":
                 raise ValueError("GPU PDMS online scoring is only valid for the joint stage")
             if gpu_pdm_context_root is None:
@@ -181,9 +182,16 @@ class WAMAgent(AbstractAgent):
             module_keys = {key for key in current_state if key.startswith(prefix)}
             if module_keys.isdisjoint(model_state):
                 reinitialized_keys.update(module_keys)
+        # Scoring heads differ between modes; transfer the remaining model weights.
+        score_prefixes = ("candidate_scorer.", "trajectory_decoder.score_head.")
+        checkpoint_pdms = any(key.startswith("candidate_scorer.") for key in model_state)
+        if checkpoint_pdms != self._config.pdms_score:
+            reinitialized_keys.update(key for key in current_state if key.startswith(score_prefixes))
         shape_mismatches = []
         filtered_state = {}
         for key, value in model_state.items():
+            if checkpoint_pdms != self._config.pdms_score and key.startswith(score_prefixes):
+                continue
             if key.startswith("planning_memory_adapter."):
                 continue
             if key not in current_state:
@@ -385,7 +393,7 @@ class WAMAgent(AbstractAgent):
         # GPU PDMS labels are computed for exactly the same refined candidate
         # tensor that the joint forward exposed.  Keep them out of the dataset
         # cache so candidate labels cannot become stale after a model update.
-        if "pdm_subscores" in predictions and "candidate_subscores" not in targets:
+        if self._config.pdms_score and "pdm_subscores" in predictions and "candidate_subscores" not in targets:
             targets = {**targets, "candidate_subscores": predictions["pdm_subscores"].detach()}
         losses = self.loss(predictions, targets)
         if not torch.isfinite(losses["total"]).all():

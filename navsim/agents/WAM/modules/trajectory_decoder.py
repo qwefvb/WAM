@@ -34,6 +34,11 @@ class TrajectoryDecoder(nn.Module):
         )
         self.initial_head = nn.Linear(dim, 3)
         self.refine_head = nn.Linear(dim, 3)
+        if not config.pdms_score:
+            self.score_head = nn.Sequential(
+                nn.Linear(dim, config.score_ffn_dim), nn.ReLU(),
+                nn.Linear(config.score_ffn_dim, 1),
+            )
         nn.init.normal_(self.refine_head.weight, std=1e-3)
         nn.init.zeros_(self.refine_head.bias)
 

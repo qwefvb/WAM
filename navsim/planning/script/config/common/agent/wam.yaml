@@ -1,6 +1,7 @@
 _target_: navsim.agents.WAM.wam_agent.WAMAgent
 config:
   # Applied only for stage=joint. Stage=world keeps spatial training enabled.
+  pdms_score: true  # false: score candidates using imitation labels
   freeze_world_model_in_joint: false
   world_model_lr_scale: 0.1
   planning_adapter_dim: 128

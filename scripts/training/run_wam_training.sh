@@ -26,6 +26,7 @@ Frequently adjusted environment variables (defaults in parentheses):
   DEPTH_ROOT            DA3 depth-label root ($PROJECT_ROOT/dataset/depth_labels_da3)
   OPENSCENE_DATA_ROOT   NAVSIM dataset root ($PROJECT_ROOT/dataset)
   WAM_EXP_ROOT          WAM experiment root ($PROJECT_ROOT/exp)
+  PDMS_SCORE            Use PDMS scoring; false uses imitation score (true)
   GPU_PDM_ENABLED       Enable online PDMS in joint stage (true)
   GPU_PDM_CONTEXT_ROOT  Prepared NPZ root (recommended), or raw metric-cache root
   NPZ_CONTEXT_ROOT      Default NPZ root (/mnt/ssd/nuscenes/liyucheng/wam/train_metric_cache_npz)
@@ -90,8 +91,8 @@ STAGE="${STAGE:-joint}"
 FREEZE_WORLD_MODEL="${FREEZE_WORLD_MODEL:-false}"
 WORLD_LR_SCALE="${WORLD_LR_SCALE:-0.1}"
 NUM_GPUS="${NUM_GPUS:-4}"
-BATCH_SIZE="${BATCH_SIZE:-2}"
-ACCUMULATE_GRAD_BATCHES="${ACCUMULATE_GRAD_BATCHES:-8}"
+BATCH_SIZE="${BATCH_SIZE:-1}"
+ACCUMULATE_GRAD_BATCHES="${ACCUMULATE_GRAD_BATCHES:-16}"
 MAX_EPOCHS="${MAX_EPOCHS:-25}"
 LR="${LR:-2e-4}"
 BASE_BATCH_SIZE="${BASE_BATCH_SIZE:-64}"
@@ -99,6 +100,7 @@ NUM_WORKERS="${NUM_WORKERS:-16}"
 PRECISION="${PRECISION:-16-mixed}"
 CACHE_PATH="${CACHE_PATH:-/mnt/ssd/nuscenes/liyucheng/wam/wam_cache_navtrain}"
 DEPTH_ROOT="${DEPTH_ROOT:-$PROJECT_ROOT/dataset/depth_labels_da3}"
+PDMS_SCORE="${PDMS_SCORE:-false}"
 GPU_PDM_ENABLED="${GPU_PDM_ENABLED:-true}"
 if [[ -z "${GPU_PDM_CONTEXT_ROOT+x}" ]]; then
   GPU_PDM_CONTEXT_ROOT="$NAVSIM_EXP_ROOT/train_metric_cache"
@@ -144,6 +146,7 @@ mkdir -p "$OUTPUT_DIR"
 args=(
     --config-name wam_training
     "agent.stage=$STAGE"
+    "agent.config.pdms_score=$PDMS_SCORE"
     "agent.config.freeze_world_model_in_joint=$FREEZE_WORLD_MODEL"
     "agent.config.world_model_lr_scale=$WORLD_LR_SCALE"
     "agent.depth_root=$DEPTH_ROOT"
@@ -162,7 +165,7 @@ args=(
     "dataloader.params.num_workers=$NUM_WORKERS"
 )
 
-if [[ "$STAGE" == "joint" && "$GPU_PDM_ENABLED" == "true" ]]; then
+if [[ "$STAGE" == "joint" && "$PDMS_SCORE" == "true" && "$GPU_PDM_ENABLED" == "true" ]]; then
     args+=(
         "agent.gpu_pdm_enabled=true"
         "agent.gpu_pdm_context_root=$GPU_PDM_CONTEXT_ROOT"

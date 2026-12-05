@@ -21,9 +21,9 @@ class TinyEncoder(nn.Module):
         return self.projection(images.mean((-1, -2)).mean(1))[:, None] + self.slots
 
 
-def tiny_model():
+def tiny_model(pdms_score=True):
     config = WAMConfig(
-        num_cameras=2, registers_per_camera=2, hidden_dim=16,
+        pdms_score=pdms_score, num_cameras=2, registers_per_camera=2, hidden_dim=16,
         memory_registers=4, num_steps=2, num_heads=4,
         num_candidates=4, planning_adapter_dim=8,
         predictor_layers=1, memory_layers=1, trajectory_layers=1,
@@ -38,6 +38,28 @@ class WAMBehaviorTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         torch.set_num_threads(2)
+
+    def test_imitation_score_uses_final_decoder_queries_and_expert_label(self):
+        model = tiny_model(pdms_score=False)
+        output = model({"current_images": torch.randn(2, 1, 2, 3, 8, 8)},
+                       torch.randn(2, 11))
+        target = output["candidate_trajectories"][:, 1].detach().clone()
+        targets = {"trajectory": target,
+                   "candidate_quality": torch.tensor([[1., 0., 0., 0.]]).expand(2, -1),
+                   "candidate_subscores": torch.zeros(2, 4, 7)}
+        losses = WAMLoss(pdms_score=False, prev_weight=0, inter_weight=0)(output, targets)
+        expected = torch.nn.functional.cross_entropy(output["candidate_scores"],
+                                                     torch.ones(2, dtype=torch.long))
+        torch.testing.assert_close(losses["score"], expected)
+        self.assertEqual(output["candidate_score_logits"], {})
+        self.assertFalse(any(key.startswith("score_") for key in losses))
+        losses["score"].backward()
+        self.assertGreater(model.trajectory_decoder.score_head[0].weight.grad.abs().sum().item(), 0)
+        self.assertGreater(model.trajectory_decoder.memory_attn.in_proj_weight.grad.abs().sum().item(), 0)
+        self.assertIsNone(model.trajectory_decoder.refine_head.weight.grad)
+        row = torch.arange(2)
+        torch.testing.assert_close(output["trajectory"],
+                                   output["candidate_trajectories"][row, output["selected_index"]])
 
     def test_planning_memory_reads_each_predicted_scene_and_is_recurrent(self):
         model = tiny_model()

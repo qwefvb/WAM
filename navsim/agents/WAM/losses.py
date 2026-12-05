@@ -34,8 +34,10 @@ class WAMLoss(nn.Module):
                  depth_gradient_weight: float = 0.5,
                  bev_class_weights: torch.Tensor | None = None,
                  current_depth_weight: float = 2.0,
-                 current_bev_weight: float = 2.0) -> None:
+                 current_bev_weight: float = 2.0,
+                 pdms_score: bool = True) -> None:
         super().__init__()
+        self.pdms_score = pdms_score
         self.depth_weight = depth_weight
         self.bev_weight = bev_weight
         self.current_depth_weight = current_depth_weight
@@ -335,7 +337,7 @@ class WAMLoss(nn.Module):
                     final_costs = costs
                 losses["trajectory"] = trajectory_loss * self.trajectory_weight
                 component_labels = None
-                if "candidate_subscores" in targets:
+                if self.pdms_score and "candidate_subscores" in targets:
                     component_labels = self._score_component_targets(
                         targets["candidate_subscores"],
                         output["candidate_scores"].shape,
@@ -348,7 +350,9 @@ class WAMLoss(nn.Module):
                 # External quality must match these exact refined candidates.
                 # With no quality or criterion labels, imitation distance is
                 # only a provisional target for learning candidate ranking.
-                if "candidate_quality" in targets:
+                if not self.pdms_score:
+                    score_target = final_costs.detach().argmin(dim=1)
+                elif "candidate_quality" in targets:
                     quality = targets["candidate_quality"]
                     if quality.shape != output["candidate_scores"].shape:
                         raise ValueError("candidate_quality must be [B,N]")

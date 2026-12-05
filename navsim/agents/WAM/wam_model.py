@@ -47,7 +47,7 @@ class WAMModel(nn.Module):
         self.depth_head = DepthHead(self.config)
         self.bev_head = BEVHead(self.config)
         self.trajectory_decoder = TrajectoryDecoder(self.config)
-        self.candidate_scorer = CandidateScorer(self.config)
+        self.candidate_scorer = CandidateScorer(self.config) if self.config.pdms_score else nn.Identity()
         self.planning_scene_adapter = PlanningAdapter(
             self.config.hidden_dim, self.config.planning_adapter_dim,
             self.config.planning_adapter_scale,
@@ -347,10 +347,15 @@ class WAMModel(nn.Module):
             trajectory = rollout["refined_trajectory"]
             rounds.append(rollout)
 
-        # Score each detached proposal against the observed scene.
-        scoring_trajectory = trajectory.detach()
-        scoring_scene = self.planning_scene_adapter(scene)
-        scores, score_logits = self.candidate_scorer(scoring_trajectory, scoring_scene)
+        if self.config.pdms_score:
+            # Preserve the original PDMS scoring path.
+            scoring_scene = self.planning_scene_adapter(scene)
+            scores, score_logits = self.candidate_scorer(trajectory.detach(), scoring_scene)
+        else:
+            # Predict candidate score from the same queries used for refinement.
+            final_queries = rounds[-1]["trajectory_queries"] if rounds else initial_queries
+            scores = self.trajectory_decoder.score_head(final_queries.mean(dim=2)).squeeze(-1)
+            score_logits = {}
         selected_index = scores.argmax(dim=1)
         row = torch.arange(batch, device=scores.device)
         result: dict[str, Any] = {
