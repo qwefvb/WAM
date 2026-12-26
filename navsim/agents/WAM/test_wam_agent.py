@@ -25,7 +25,7 @@ class WAMAgentTest(unittest.TestCase):
 
     def make_agent_with_config(self, config, stage, **kwargs):
         with patch("navsim.agents.WAM.wam_agent.WAMModel",
-                   side_effect=lambda cfg: WAMModel(cfg, scene_encoder=TinyEncoder())):
+                   side_effect=lambda cfg, **kw: WAMModel(cfg, scene_encoder=TinyEncoder(), **kw)):
             return WAMAgent(config=config, stage=stage,
                             feature_builders=[], target_builders=[], **kwargs)
 
@@ -137,11 +137,16 @@ class WAMAgentTest(unittest.TestCase):
 
     def test_joint_loads_world_checkpoint_and_trains_planning(self):
         world = self.make_agent("world")
+        with torch.no_grad():
+            world._wam_model.scene_encoder.slots.fill_(0.42)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "world.ckpt"
             torch.save({"state_dict": {f"agent._wam_model.{key}": value
                                        for key, value in world._wam_model.state_dict().items()}}, path)
             joint = self.make_agent("joint", world_checkpoint_path=str(path))
+        model = joint._wam_model
+        torch.testing.assert_close(model.planning_scene_encoder.slots, world._wam_model.scene_encoder.slots)
+        self.assertNotEqual(model.planning_scene_encoder.slots.data_ptr(), model.scene_encoder.slots.data_ptr())
         torch.testing.assert_close(
             joint._wam_model.world_predictor.blocks[0].cross_attn.in_proj_weight,
             world._wam_model.world_predictor.blocks[0].cross_attn.in_proj_weight,
@@ -160,6 +165,25 @@ class WAMAgentTest(unittest.TestCase):
         self.assertIsNone(joint._wam_model.world_predictor.blocks[0].cross_attn.in_proj_weight.grad)
         self.assertIsNotNone(joint._wam_model.trajectory_memory.initial.grad)
         self.assertIsNotNone(joint._wam_model.trajectory_decoder.refine_head.weight.grad)
+
+    def test_joint_checkpoint_preserves_distinct_encoder_weights(self):
+        source = self.make_agent("joint")._wam_model
+        with torch.no_grad():
+            source.planning_scene_encoder.slots.add_(1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "joint.ckpt"
+            state = source.state_dict()
+            torch.save(state, path)
+            agent = self.make_agent("joint", checkpoint_path=str(path))
+            agent.initialize()
+            model = agent._wam_model
+            torch.testing.assert_close(model.scene_encoder.slots, source.scene_encoder.slots)
+            torch.testing.assert_close(model.planning_scene_encoder.slots,
+                                       source.planning_scene_encoder.slots)
+            del state["planning_scene_encoder.slots"]
+            torch.save(state, path)
+            with self.assertRaisesRegex(RuntimeError, "planning_scene_encoder.slots"):
+                agent.initialize()
 
     def test_joint_freeze_switch_and_optimizer_parameter_boundary(self):
         for frozen in (True, False):

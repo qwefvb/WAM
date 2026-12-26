@@ -33,7 +33,7 @@ class WAMAgent(AbstractAgent):
 
     Stage one (``world``) learns world dynamics from recorded actions, depth
     and BEV. Stage two (``joint``) loads stage-one weights and optimizes
-    planning and scoring through detached scene reads. The transferred
+    planning and scoring with a separate scene encoder. The transferred
     world model is trained by recorded-action spatial losses.
     Full world freezing remains an optional baseline.
     ``world_checkpoint_path`` is a model-weight transfer, whereas Lightning's
@@ -81,14 +81,18 @@ class WAMAgent(AbstractAgent):
         self.stage = stage
         # Dataset caching needs only the builders. Avoid loading DINO in every
         # cache worker; normal training/inference keeps the default True.
-        self._wam_model = WAMModel(config) if build_model else None
+        self._wam_model = (
+            WAMModel(config, build_planning_encoder=stage == "joint") if build_model else None
+        )
         if self._wam_model is not None:
             self._wam_model.set_world_model_frozen(
                 stage == "joint" and config.freeze_world_model_in_joint
             )
             # Stage-one spatial training never uses planning parameters.
-            for name in self._wam_model.PLANNING_MODULE_NAMES:
-                getattr(self._wam_model, name).requires_grad_(stage == "joint")
+            # In joint training preserve the encoder's DINO/LoRA freeze flags.
+            if stage == "world":
+                for name in self._wam_model.PLANNING_MODULE_NAMES:
+                    getattr(self._wam_model, name).requires_grad_(False)
         self.loss = loss if loss is not None else WAMLoss(
             pdms_score=config.pdms_score,
             depth_weight=config.depth_weight,
@@ -168,7 +172,18 @@ class WAMAgent(AbstractAgent):
         if not model_state:
             raise ValueError(f"no WAM model weights found in {path}")
 
-        # World-stage checkpoints contain the complete WAMModel state, even
+        # Stage-one and legacy checkpoints only have the world encoder.
+        # load_state_dict copies tensors into distinct parameters. Never fill
+        # gaps in a partially saved planning encoder.
+        if self.stage == "joint" and not any(
+            key.startswith("planning_scene_encoder.") for key in model_state
+        ):
+            model_state.update({
+                "planning_" + key: value for key, value in model_state.items()
+                if key.startswith("scene_encoder.")
+            })
+
+        # World-stage checkpoints contain the trajectory decoder, even
         # though the trajectory decoder is not used by world training.  This
         # includes candidate_queries, whose shape is tied to the number of
         # planning candidates.  Let a joint run change that number by keeping

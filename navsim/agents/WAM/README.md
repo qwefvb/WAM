@@ -4,7 +4,14 @@ WAMModel contains the model and losses. WAMAgent connects them to NAVSIM's
 AbstractAgent training interface. Source files in this directory leave the
 existing DrivoR agent untouched.
 
-The scene encoder reuses DrivoR's DINOv2-LoRA ImgEncoder. The learnable
+Joint training uses two independent copies of DrivoR's DINOv2-LoRA ImgEncoder.
+The world encoder (`scene_encoder`) processes the observed history and supplies
+depth and BEV features. The planning encoder (`planning_scene_encoder`) processes
+only the latest frame for trajectory generation and scoring. Each has its own
+LoRA weights, projection and scene queries. Both retain the configured DINO
+freeze flags. This adds one image encoding pass per current frame.
+
+The learnable
 scene_embeds are input queries; the encoder outputs are the scene registers
 predicted by the world model. Defaults: 4 cameras × 16 registers, 32 memory
 registers, width 256, 8 steps at 0.5 seconds, and 64 planning candidates.
@@ -18,6 +25,8 @@ Input conventions:
 - history_actions: [B,H-1,5], required when H > 1.
 - Each action: local_dx, local_dy, sin(local_dyaw), cos(local_dyaw), dt_seconds.
 - history_registers: [B,H,Ncam*registers_per_camera,D], alternative to images.
+  With registers alone, both image encoders are bypassed and planning uses
+  detached current registers. Supply images to train the planning encoder.
 - current_ego_status: [B,ego_dim] or [B,H,ego_dim].
 - future_actions: [B,K,5], recorded actions for world supervision in either
   training stage.
@@ -138,17 +147,22 @@ highest-scoring candidate. Scoring does not run another world rollout.
 
 By default, `WAMAgent(stage="joint")` continues training the world model
 from current reconstruction and the separate recorded-action future depth/BEV
-branch. Initial planning and scoring read detached observed scene tokens.
+branch. Initial planning and scoring share the adapted planning tokens.
+Their losses update the planning encoder and leave the world encoder unchanged.
 Candidate world steps run without autograd. Trajectory losses train the
 memory updater across rollout steps and train the trajectory decoder.
 Recorded-action world steps remain fully differentiable through the encoder,
 action encoder, predictor, scene memory and spatial heads.
 
-The optimizer has named `world` and `planning` parameter groups. In joint
+The optimizer has named `world` and `planning` parameter groups, each
+including its own encoder. In joint
 training, `world_model_lr_scale=0.1` sets the world learning rate to one tenth
 of the planning learning rate, including batch scaling, warmup and cosine
 decay. Stage `world` uses the full base learning rate and excludes planning
-parameters. The planning scene adapter is a LayerNorm/MLP residual adapter
+parameters. Stage one builds only the world encoder. When loading a stage-one
+or legacy single-encoder checkpoint, WAMAgent copies the trained world encoder
+weights into both encoders. A joint checkpoint with two encoders restores
+their weights separately. The planning scene adapter is a LayerNorm/MLP residual adapter
 with a zero-initialized output projection, bottleneck width 128 and residual
 scale 0.01. The trajectory memory uses a residual cross-attention update
 and the same token count as scene memory.
@@ -242,9 +256,8 @@ noc=1, dac=1, ddc=0, ttc=5, ep=5, comfort=2. The composite matches DrivoR's
 weighted log-score formula. The scorer reads the final candidate plan
 through a trajectory embedding and cross-attends directly to the fixed
 observed T scene registers. The final candidate trajectory is detached
-for scoring. Score loss trains the scorer and planning scene adapter.
-The scene adapter reads detached scene tokens, so score loss does not train
-the scene encoder.
+for scoring. Score loss trains the scorer, planning scene adapter
+and planning encoder.
 It does not update the world predictor, memory register, trajectory queries
 or trajectory heads. Trajectory losses still train the planning rollout.
 

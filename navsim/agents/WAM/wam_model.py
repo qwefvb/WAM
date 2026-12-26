@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from copy import deepcopy
 from typing import Any
 
 import torch
@@ -31,16 +32,22 @@ class WAMModel(nn.Module):
         "memory_register", "depth_head", "bev_head",
     )
     PLANNING_MODULE_NAMES = (
-        "planning_scene_adapter", "trajectory_memory",
+        "planning_scene_encoder", "planning_scene_adapter", "trajectory_memory",
         "trajectory_decoder", "candidate_scorer",
     )
 
     def __init__(self, config: WAMConfig | None = None,
-                 scene_encoder: nn.Module | None = None) -> None:
+                 scene_encoder: nn.Module | None = None, *,
+                 build_planning_encoder: bool = True) -> None:
         super().__init__()
         self.config = config or WAMConfig()
         self.scene_encoder = scene_encoder if scene_encoder is not None else SceneEncoder(self.config)
 
+        # Stage one omits the second backbone so its checkpoint contains only
+        # the trained encoder. Joint training starts with independent weights.
+        self.planning_scene_encoder = (
+            deepcopy(self.scene_encoder) if build_planning_encoder else nn.Identity()
+        )
         self.action_encoder = ActionEncoder(self.config.hidden_dim, self.config.step_seconds)
         self.world_predictor = WorldPredictor(self.config)
         self.memory_register = MemoryRegister(self.config)
@@ -306,7 +313,12 @@ class WAMModel(nn.Module):
         so future depth/BEV labels remain aligned with the recorded scene.
         """
         scene, initial_memory, depth_features = self._encode_history(observations)
-        planning_scene = self.planning_scene_adapter(scene)
+        # Cached registers and world-only evaluation have no second image path.
+        if "current_images" in observations and not isinstance(self.planning_scene_encoder, nn.Identity):
+            planning_tokens = self.planning_scene_encoder(observations["current_images"][:, -1])
+        else:
+            planning_tokens = scene.detach()
+        planning_scene = self.planning_scene_adapter(planning_tokens)
         if ego_status.ndim == 3:
             ego_status = ego_status[:, -1]
         initial_candidates, initial_queries = self.trajectory_decoder.initialize(
@@ -348,9 +360,7 @@ class WAMModel(nn.Module):
             rounds.append(rollout)
 
         if self.config.pdms_score:
-            # Preserve the original PDMS scoring path.
-            scoring_scene = self.planning_scene_adapter(scene)
-            scores, score_logits = self.candidate_scorer(trajectory.detach(), scoring_scene)
+            scores, score_logits = self.candidate_scorer(trajectory.detach(), planning_scene)
         else:
             # Predict candidate score from the same queries used for refinement.
             final_queries = rounds[-1]["trajectory_queries"] if rounds else initial_queries
